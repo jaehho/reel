@@ -320,12 +320,16 @@ main {
 }
 /* A play overlay over the contact strip: click the footage to preview the
    session before importing. Hidden until hover/focus so the frames read clean.
-   It never takes the click: it sits over a frame (the middle of the third, in a
-   strip with a "+N" tile), and a frame starts the preview at its capture (#19). */
+   A frame starts the preview at its capture (#19), so the icon sits over the
+   first frame, the session's first capture, and takes no clicks: a click on it
+   is a click on that frame, the session's start. Centred on the whole strip it
+   would sit over a later frame and start partway through. */
 .strip-play {
   position: absolute;
   inset: 0;
   display: grid;
+  grid-template-columns: 58px; /* the first frame's width (.frame) */
+  justify-content: start;
   place-items: center;
   border-radius: inherit;
   background: color-mix(in oklab, #000 32%, transparent);
