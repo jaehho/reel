@@ -78,15 +78,23 @@ pub async fn scan_card() -> Result<Option<CardInfo>, String> {
 #[tauri::command]
 pub async fn thumb(path: String, fileid: String) -> Option<String> {
     let cfg = Config::from_env();
-    tauri::async_runtime::spawn_blocking(move || {
-        let what = format!("thumb {path}");
+    let posted = path.clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        let what = format!("thumb {posted}");
         reel_core::log::timed(&what, || {
-            reel_core::thumbs::poster_data_uri(&cfg, Path::new(&path), &fileid)
+            reel_core::thumbs::poster_data_uri(&cfg, Path::new(&posted), &fileid)
         })
     })
     .await
-    .ok()
-    .flatten()
+    {
+        Ok(uri) => uri,
+        Err(join) => {
+            // The placeholder is still the right thing to show, but `.ok().flatten()`
+            // made a panicked poster look exactly like a clip ffmpeg can't read.
+            reel_core::log::error("tauri", &format!("thumb failed for {path}: {join}"));
+            None
+        }
+    }
 }
 
 /// Copy the card's capture session spanning `[start, end]` into `trip`, streaming
