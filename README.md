@@ -39,11 +39,7 @@ make help     # every target
 
 ### When something goes wrong
 
-reel writes JSONL to `<XDG_STATE_HOME>/reel/log/reel.jsonl` (usually
-`~/.local/state/reel/log/`) — UI and engine to the same file, in order, so a
-misbehaving window leaves a trace rather than needing a reproduction. It rotates
-at 2 MiB and keeps one previous generation. `make errors` is the fast way in; a
-bug report is far more useful with those lines attached.
+reel writes JSONL to `<XDG_STATE_HOME>/reel/log/reel.jsonl` (usually `~/.local/state/reel/log/`) — UI and engine to the same file, in order, so a misbehaving window leaves a trace rather than needing a reproduction. Each line carries the `pid` of the process that wrote it, so two reels running at once can be told apart. It rotates at 2 MiB and keeps one previous generation. `make errors` is the fast way in; a bug report is far more useful with those lines attached.
 
 No npm or tauri-cli needed — the static frontend is embedded at compile time, so
 a plain `cargo build` produces the shipping binary too (the AUR recipe in

@@ -138,10 +138,15 @@ fn slow_record(ts: i64, what: &str, ms: u128) -> Option<String> {
 /// One JSONL line. Built through `serde_json` rather than `format!` so a message
 /// containing a quote or a newline — a panic payload, a JS stack trace — can't
 /// break the one-object-per-line invariant the whole format rests on.
+///
+/// `pid` names the process that wrote the line. Two reels running at once append
+/// to the same file, and the pid is what tells their lines apart; runs one after
+/// another are already split by their "reel started" line.
 fn record(ts: i64, level: Level, src: &str, msg: &str, ctx: Option<Value>) -> String {
     let mut rec = Map::new();
     rec.insert("at".into(), json!(iso8601(ts)));
     rec.insert("ts".into(), json!(ts));
+    rec.insert("pid".into(), json!(std::process::id()));
     rec.insert("lvl".into(), json!(level.as_str()));
     rec.insert("src".into(), json!(src));
     rec.insert("msg".into(), json!(msg));
@@ -223,6 +228,11 @@ mod tests {
         assert_eq!(v["msg"], "boom \"quoted\"\nand a second line");
         assert_eq!(v["ctx"]["trip"], "ha-giang");
         assert_eq!(v["at"], "1970-01-01T00:00:00Z");
+        assert_eq!(
+            v["pid"],
+            std::process::id(),
+            "every line names its process, so two runs at once can be told apart"
+        );
     }
 
     #[test]
