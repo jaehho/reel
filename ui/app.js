@@ -439,17 +439,24 @@ function sessionRow(s) {
 
   // The contact strip: a few frames spread across the session's captures (videos
   // and photos alike). Click it to watch the session before importing (read-only).
+  // A frame starts at its own capture (#19); the play badge, the "+N" tile, a gap
+  // and Enter/Space start at the session's first clip.
   const strip = el("div", "strip");
-  for (const ref of s.strip) strip.append(frameImg(ref));
+  for (const ref of s.strip) {
+    const img = frameImg(ref);
+    img.dataset.master = ref.path; // the same path as the playlist's `master`
+    strip.append(img);
+  }
   if (s.captures > s.strip.length)
     strip.append(el("div", "more tnum", `+${s.captures - s.strip.length}`));
   strip.append(elHTML("div", "strip-play", ICON_PLAY));
   strip.setAttribute("role", "button");
   strip.tabIndex = 0;
-  strip.title = "Preview this session";
+  strip.title = "Preview this session — click a frame to start there";
   strip.setAttribute("aria-label", `Preview the ${fmtRange(s.start, s.end)} session`);
-  const preview = () => openCardPreview([s.start, s.end], `Card · ${fmtRange(s.start, s.end)}`);
-  strip.onclick = preview;
+  const preview = (startAt) =>
+    openCardPreview([s.start, s.end], `Card · ${fmtRange(s.start, s.end)}`, startAt);
+  strip.onclick = (e) => preview(e.target.closest(".frame")?.dataset.master);
   strip.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -1946,7 +1953,8 @@ async function openReview(t) {
 // session's [start, end] window — a way to watch what's on a card before
 // importing it. No marks, move, or delete; proxies build off-trip (into the
 // cache), and clips stream straight off the card via the broadened clip scope.
-async function openCardPreview(win, label) {
+// `startAt` is the master of a frame clicked in the session strip (#19).
+async function openCardPreview(win, label, startAt = null) {
   if (P.open) return; // same focused-strip-behind-the-player trap as openReview
   parkFocus();
   let pl;
@@ -1987,7 +1995,8 @@ async function openCardPreview(win, label) {
   setPlayIcon(false);
   renderMarks();
   renderFilmstrip();
-  loadClip(resumeIndex(P.clips, pl.last, firstPlayable()), null, 1);
+  const start = previewStart(P.clips, startAt, resumeIndex(P.clips, pl.last, firstPlayable()));
+  loadClip(start.i, null, start.dir);
 }
 
 // Read-only look at one clip (#58) — the dedup rows and organize cells are
@@ -2069,6 +2078,15 @@ function resumeIndex(clips, last, fallback) {
     if (i >= 0) return i;
   }
   return fallback;
+}
+// Where a card preview starts (#19). A frame clicked in the session strip
+// starts at its capture, from the beginning, as an explicit pick (dir 0): a
+// stub shows why it won't play instead of being skipped. Without one (the play
+// badge, Enter/Space), or for a path not in the playlist, it starts at
+// `fallback` and steps forward past what can't play.
+function previewStart(clips, startAt, fallback) {
+  const i = resumeIndex(clips, startAt, -1);
+  return i >= 0 ? { i, dir: 0 } : { i: fallback, dir: 1 };
 }
 
 // A clip counts as reviewed once it has been on screen (#55) — the filmstrip

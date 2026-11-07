@@ -319,7 +319,9 @@ main {
   border-radius: var(--radius-xs);
 }
 /* A play overlay over the contact strip: click the footage to preview the
-   session before importing. Hidden until hover/focus so the frames read clean. */
+   session before importing. Hidden until hover/focus so the frames read clean.
+   The badge itself takes clicks (the session from its first clip); a frame
+   around it starts at that capture (#19). */
 .strip-play {
   position: absolute;
   inset: 0;
@@ -336,6 +338,7 @@ main {
   height: 24px;
   fill: #fff;
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.55));
+  pointer-events: auto;
 }
 .strip:hover .strip-play,
 .strip:focus-visible .strip-play {
@@ -357,6 +360,10 @@ main {
 }
 .frame.loaded {
   opacity: 1;
+}
+/* The frame a click would start at (#19) */
+.strip .frame:hover {
+  box-shadow: 0 0 0 2px var(--text);
 }
 .strip .more {
   width: 58px;

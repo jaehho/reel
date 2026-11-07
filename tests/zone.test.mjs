@@ -326,6 +326,57 @@ check("review: the end panel counts marks and clips", rev.markSummary([{ master:
 check("review: one mark reads singular", rev.markSummary([{ master: "a" }]), "1 mark in 1 clip");
 check("review: no marks say so", rev.markSummary([]), "End of the trip — nothing marked.");
 
+// Card preview (#19): a frame clicked in a session's strip starts at that
+// capture, from 0 s, as an explicit pick, so a stub there says why it won't
+// play instead of being stepped past. The badge and Enter/Space start at the
+// first playable clip. The real openCardPreview, with the engine faked.
+const cardCode = [
+  ...["resumeIndex", "previewStart", "nextPlayable", "firstPlayable"].map((n) =>
+    grab(new RegExp(`function ${n}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`), n)
+  ),
+  grab(/async function openCardPreview\([^)]*\) \{[\s\S]*?\n\}/, "openCardPreview"),
+].join("\n");
+const card = (clips) => {
+  const seen = { load: null, toasts: [] };
+  const node = { classList: { add() {}, remove() {} }, style: { setProperty() {} }, textContent: "", hidden: true };
+  const stubs = {
+    P: { open: false, clipBase: "http://127.0.0.1:1" },
+    parkFocus: () => {},
+    invoke: async () => ({ trip: "card", clips, marks: [], last: null, watched: [] }),
+    toast: (msg) => seen.toasts.push(msg),
+    $: () => node,
+    document: { body: { classList: { add() {} } } },
+    setPlayIcon: () => {},
+    renderMarks: () => {},
+    renderFilmstrip: () => {},
+    loadClip: (...a) => (seen.load = a),
+  };
+  const names = Object.keys(stubs);
+  const api = new Function(...names, `${cardCode}; return { openCardPreview, previewStart };`)(
+    ...names.map((k) => stubs[k])
+  );
+  return { ...api, seen };
+};
+const onCard = [
+  { master: "/card/DCIM/DJI_0001.MP4", stub: true },
+  { master: "/card/DCIM/DJI_0002.MP4" },
+  { master: "/card/DCIM/DJI_0003_D.JPG", photo: true },
+  { master: "/card/DCIM/DJI_0004.MP4", stub: true },
+];
+const cp = card(onCard);
+check("card: a frame starts at its capture", json(cp.previewStart(onCard, "/card/DCIM/DJI_0003_D.JPG", 1)), json({ i: 2, dir: 0 }));
+check("card: a stub's frame is picked, not stepped past", json(cp.previewStart(onCard, "/card/DCIM/DJI_0004.MP4", 1)), json({ i: 3, dir: 0 }));
+check("card: a path not in the playlist falls back", json(cp.previewStart(onCard, "/card/DCIM/gone.MP4", 1)), json({ i: 1, dir: 1 }));
+check("card: no frame falls back", json(cp.previewStart(onCard, null, 1)), json({ i: 1, dir: 1 }));
+await cp.openCardPreview([1, 2], "Card", "/card/DCIM/DJI_0004.MP4");
+check("card: the clicked stub loads as an explicit pick from 0 s", json(cp.seen.load), json([3, null, 0]));
+const badge = card(onCard);
+await badge.openCardPreview([1, 2], "Card", undefined);
+check("card: the badge starts past the leading stub, stepping on", json(badge.seen.load), json([1, null, 1]));
+const keys = card(onCard);
+await keys.openCardPreview([1, 2], "Card");
+check("card: so does Enter/Space", json(keys.seen.load), json([1, null, 1]));
+
 // Dedup (#58): the button names what the ticks would do, and the confirm names
 // the trips that lose what — the two sentences that make a prune decidable.
 const dedupCode = [
