@@ -439,8 +439,9 @@ function sessionRow(s) {
 
   // The contact strip: a few frames spread across the session's captures (videos
   // and photos alike). Click it to watch the session before importing (read-only).
-  // A frame starts at its own capture (#19); the play badge, the "+N" tile, a gap
-  // and Enter/Space start at the session's first clip.
+  // A frame starts at its own capture (#19); the "+N" tile, a gap, a frame whose
+  // thumbnail never loaded (it shows as a gap) and Enter/Space start at the
+  // session's first playable clip.
   const strip = el("div", "strip");
   for (const ref of s.strip) {
     const img = frameImg(ref);
@@ -456,7 +457,7 @@ function sessionRow(s) {
   strip.setAttribute("aria-label", `Preview the ${fmtRange(s.start, s.end)} session`);
   const preview = (startAt) =>
     openCardPreview([s.start, s.end], `Card · ${fmtRange(s.start, s.end)}`, startAt);
-  strip.onclick = (e) => preview(e.target.closest(".frame")?.dataset.master);
+  strip.onclick = (e) => preview(e.target.closest(".frame.loaded")?.dataset.master);
   strip.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -2081,8 +2082,8 @@ function resumeIndex(clips, last, fallback) {
 }
 // Where a card preview starts (#19). A frame clicked in the session strip
 // starts at its capture, from the beginning, as an explicit pick (dir 0): a
-// stub shows why it won't play instead of being skipped. Without one (the play
-// badge, Enter/Space), or for a path not in the playlist, it starts at
+// stub shows why it won't play instead of being skipped. Without one (the "+N"
+// tile, Enter/Space), or for a path not in the playlist, it starts at
 // `fallback` and steps forward past what can't play.
 function previewStart(clips, startAt, fallback) {
   const i = resumeIndex(clips, startAt, -1);

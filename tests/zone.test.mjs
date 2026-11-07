@@ -328,8 +328,9 @@ check("review: no marks say so", rev.markSummary([]), "End of the trip — nothi
 
 // Card preview (#19): a frame clicked in a session's strip starts at that
 // capture, from 0 s, as an explicit pick, so a stub there says why it won't
-// play instead of being stepped past. The badge and Enter/Space start at the
-// first playable clip. The real openCardPreview, with the engine faked.
+// play instead of being stepped past. The "+N" tile, a gap and Enter/Space
+// start at the first playable clip. The real openCardPreview, with the engine
+// faked.
 const cardCode = [
   ...["resumeIndex", "previewStart", "nextPlayable", "firstPlayable"].map((n) =>
     grab(new RegExp(`function ${n}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`), n)
@@ -370,9 +371,9 @@ check("card: a path not in the playlist falls back", json(cp.previewStart(onCard
 check("card: no frame falls back", json(cp.previewStart(onCard, null, 1)), json({ i: 1, dir: 1 }));
 await cp.openCardPreview([1, 2], "Card", "/card/DCIM/DJI_0004.MP4");
 check("card: the clicked stub loads as an explicit pick from 0 s", json(cp.seen.load), json([3, null, 0]));
-const badge = card(onCard);
-await badge.openCardPreview([1, 2], "Card", undefined);
-check("card: the badge starts past the leading stub, stepping on", json(badge.seen.load), json([1, null, 1]));
+const gap = card(onCard);
+await gap.openCardPreview([1, 2], "Card", undefined);
+check("card: a click off the frames starts past the leading stub, stepping on", json(gap.seen.load), json([1, null, 1]));
 const keys = card(onCard);
 await keys.openCardPreview([1, 2], "Card");
 check("card: so does Enter/Space", json(keys.seen.load), json([1, null, 1]));
