@@ -431,31 +431,44 @@ function sessionAction(act, s) {
   // inline progress bar); nothing else reaches here.
 }
 
-// One session's row on the card panel. Folded and live rows are the same shape,
-// so the fold in renderCard can reuse it (#54).
-function sessionRow(s) {
-  const row = el("div", "session");
-  const c = sessionCounts(s);
-
-  // The contact strip: a few frames spread across the session's captures (videos
-  // and photos alike). Click it to watch the session before importing (read-only).
+// A session's contact strip: a few frames spread across its captures (videos and
+// photos alike). Click it to watch the session before importing (read-only). A
+// frame starts at its own capture (#19); the "+N" tile, a gap, a frame whose
+// thumbnail never loaded (it shows as a gap) and Enter/Space start at the
+// session's first playable clip. The play badge takes no clicks and sits over the
+// first frame (style.css), so a click on it starts at the session's first capture.
+function sessionStrip(s) {
   const strip = el("div", "strip");
-  for (const ref of s.strip) strip.append(frameImg(ref));
+  for (const ref of s.strip) {
+    const img = frameImg(ref);
+    img.dataset.master = ref.path; // the same path as the playlist's `master`
+    strip.append(img);
+  }
   if (s.captures > s.strip.length)
     strip.append(el("div", "more tnum", `+${s.captures - s.strip.length}`));
   strip.append(elHTML("div", "strip-play", ICON_PLAY));
   strip.setAttribute("role", "button");
   strip.tabIndex = 0;
-  strip.title = "Preview this session";
+  strip.title = "Preview this session — click a frame to start there";
   strip.setAttribute("aria-label", `Preview the ${fmtRange(s.start, s.end)} session`);
-  const preview = () => openCardPreview([s.start, s.end], `Card · ${fmtRange(s.start, s.end)}`);
-  strip.onclick = preview;
+  const preview = (startAt) =>
+    openCardPreview([s.start, s.end], `Card · ${fmtRange(s.start, s.end)}`, startAt);
+  strip.onclick = (e) => preview(e.target.closest(".frame.loaded")?.dataset.master);
   strip.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       preview();
     }
   };
+  return strip;
+}
+
+// One session's row on the card panel. Folded and live rows are the same shape,
+// so the fold in renderCard can reuse it (#54).
+function sessionRow(s) {
+  const row = el("div", "session");
+  const c = sessionCounts(s);
+  const strip = sessionStrip(s);
 
   const when = el("div", "when");
   when.append(el("div", "range tnum", fmtRange(s.start, s.end)), el("div", "ago", ago(s.end)));
@@ -1835,6 +1848,7 @@ const photoEl = $("#photo");
 // player state
 const P = {
   open: false,
+  opening: false, // a card preview's playlist is on its way (openCardPreview)
   preview: false, // read-only card preview: no marks/move/delete, proxies off-trip
   trip: null,
   clips: [],
@@ -1946,9 +1960,22 @@ async function openReview(t) {
 // session's [start, end] window — a way to watch what's on a card before
 // importing it. No marks, move, or delete; proxies build off-trip (into the
 // cache), and clips stream straight off the card via the broadened clip scope.
-async function openCardPreview(win, label) {
-  if (P.open) return; // same focused-strip-behind-the-player trap as openReview
+// `startAt` is the master of a frame clicked in the session strip (#19).
+//
+// `opening` shuts out a second click while the playlist is on its way: two
+// frames clicked in quick succession would each open the player, and whichever
+// reply came back last would decide what's on screen. The first click wins.
+async function openCardPreview(win, label, startAt = null) {
+  if (P.open || P.opening) return; // same focused-strip-behind-the-player trap as openReview
   parkFocus();
+  P.opening = true;
+  try {
+    await showCardPreview(win, label, startAt);
+  } finally {
+    P.opening = false;
+  }
+}
+async function showCardPreview(win, label, startAt) {
   let pl;
   try {
     pl = await invoke("card_playlist", { start: win ? win[0] : null, end: win ? win[1] : null });
@@ -1987,7 +2014,8 @@ async function openCardPreview(win, label) {
   setPlayIcon(false);
   renderMarks();
   renderFilmstrip();
-  loadClip(resumeIndex(P.clips, pl.last, firstPlayable()), null, 1);
+  const start = previewStart(P.clips, startAt, resumeIndex(P.clips, pl.last, firstPlayable()));
+  loadClip(start.i, null, start.dir);
 }
 
 // Read-only look at one clip (#58) — the dedup rows and organize cells are
@@ -2069,6 +2097,18 @@ function resumeIndex(clips, last, fallback) {
     if (i >= 0) return i;
   }
   return fallback;
+}
+// Where a card preview starts (#19): `i` is the clip a frame clicked in the
+// session strip names, so a stub there shows its "Empty clip" note rather than
+// being stepped past. Without one (the "+N" tile, a gap, Enter/Space), or for a
+// path not in the playlist, it is `fallback`, where firstPlayable has already
+// stepped past the stubs. `dir` is loadClip's: 0 for an explicit pick, 1 for
+// stepping on. loadClip reads it only after a health probe, which preview skips,
+// so today it changes nothing; it says what a probe should do if preview ever
+// runs one.
+function previewStart(clips, startAt, fallback) {
+  const i = resumeIndex(clips, startAt, -1);
+  return i >= 0 ? { i, dir: 0 } : { i: fallback, dir: 1 };
 }
 
 // A clip counts as reviewed once it has been on screen (#55) — the filmstrip

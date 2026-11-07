@@ -166,7 +166,8 @@ footage. Each trip also shows **what's yours vs. pulled from others** (by
 `share=` line, shown as "unknown" until a verified push records it.
 
 The inserted card can be **previewed** before importing (click a session's contact
-strip to skim it full-screen, read-only). **Photos are first-class captures**
+strip to skim it full-screen, read-only; a click on one of its frames starts at that
+capture). **Photos are first-class captures**
 alongside video — pictures and DJI **panoramas** import, cluster into sessions,
 push, and clear exactly like clips (a panorama is imported as the drone's single
 finished, stitched image, not its raw source frames; those frames are swept off the

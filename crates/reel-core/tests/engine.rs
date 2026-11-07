@@ -1851,6 +1851,49 @@ fn card_proxy_cache_is_within_clip_scope() {
 }
 
 #[test]
+fn every_strip_frame_is_a_clip_in_its_sessions_preview() {
+    // A frame clicked in a session's contact strip starts the card preview at
+    // that capture (#19): the UI looks the frame's path up among the preview
+    // playlist's masters. Each side prints the card path itself (the strip's
+    // ClipRef.path, the playlist's ReviewClip.master), so if either changed
+    // how, every click would quietly fall back to the session's first clip.
+    let d = tempfile::tempdir().unwrap();
+    let dcim = d.path().join("card/DCIM");
+    let at = 1_700_000_000;
+    // Session A: six captures, of which the strip spreads four (the 1st,
+    // 2nd, 4th and 6th): a clip, a photo, a clip in a subfolder and a stub.
+    touch(&dcim.join("DJI_0001.MP4"), 1, 600_000, at);
+    touch(&dcim.join("DJI_0002_D.JPG"), 2, 2_000, at + 60);
+    touch(&dcim.join("DJI_0003.MP4"), 3, 600_000, at + 120);
+    touch(&dcim.join("100MEDIA/DJI_0004.MP4"), 4, 600_000, at + 180);
+    touch(&dcim.join("DJI_0005.MP4"), 5, 600_000, at + 240);
+    touch(&dcim.join("DJI_0006.MP4"), 6, 1_000, at + 300);
+    // Session B, a day later.
+    touch(&dcim.join("DJI_0007.MP4"), 7, 600_000, at + 86_400);
+    touch(&dcim.join("DJI_0008.MP4"), 8, 600_000, at + 86_460);
+    let (lib, state) = (d.path().join("Videos"), d.path().join("state"));
+    let c = cfg(&lib, &state, Some(dcim));
+
+    let card = scan_card(&c).expect("a card is present");
+    assert_eq!(card.sessions.len(), 2);
+    assert_eq!(card.sessions[0].strip.len(), 4, "a spread, not all six");
+    let mut picked = Vec::new();
+    for s in &card.sessions {
+        let pl = reel_core::card_playlist(&c, Some((s.start, s.end))).unwrap();
+        for f in &s.strip {
+            let clip = pl.clips.iter().find(|c| c.master == f.path);
+            let Some(clip) = clip else {
+                let masters: Vec<_> = pl.clips.iter().map(|c| &c.master).collect();
+                panic!("strip frame {} is not in its preview: {masters:?}", f.path);
+            };
+            picked.push((clip.photo, clip.stub));
+        }
+    }
+    assert!(picked.contains(&(true, false)), "a photo frame joins too");
+    assert!(picked.contains(&(false, true)), "and a stub's frame");
+}
+
+#[test]
 fn mime_forces_video_for_camera_proxies() {
     assert_eq!(
         reel_core::serve::mime_for(Path::new("/x/DJI_0001.LRF")),
