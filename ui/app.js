@@ -431,17 +431,13 @@ function sessionAction(act, s) {
   // inline progress bar); nothing else reaches here.
 }
 
-// One session's row on the card panel. Folded and live rows are the same shape,
-// so the fold in renderCard can reuse it (#54).
-function sessionRow(s) {
-  const row = el("div", "session");
-  const c = sessionCounts(s);
-
-  // The contact strip: a few frames spread across the session's captures (videos
-  // and photos alike). Click it to watch the session before importing (read-only).
-  // A frame starts at its own capture (#19); the "+N" tile, a gap, a frame whose
-  // thumbnail never loaded (it shows as a gap) and Enter/Space start at the
-  // session's first playable clip.
+// A session's contact strip: a few frames spread across its captures (videos and
+// photos alike). Click it to watch the session before importing (read-only). A
+// frame starts at its own capture (#19); the "+N" tile, a gap, a frame whose
+// thumbnail never loaded (it shows as a gap) and Enter/Space start at the
+// session's first playable clip. The play badge takes no clicks and sits over the
+// first frame (style.css), so a click on it starts at the session's first capture.
+function sessionStrip(s) {
   const strip = el("div", "strip");
   for (const ref of s.strip) {
     const img = frameImg(ref);
@@ -464,6 +460,15 @@ function sessionRow(s) {
       preview();
     }
   };
+  return strip;
+}
+
+// One session's row on the card panel. Folded and live rows are the same shape,
+// so the fold in renderCard can reuse it (#54).
+function sessionRow(s) {
+  const row = el("div", "session");
+  const c = sessionCounts(s);
+  const strip = sessionStrip(s);
 
   const when = el("div", "when");
   when.append(el("div", "range tnum", fmtRange(s.start, s.end)), el("div", "ago", ago(s.end)));
@@ -1843,6 +1848,7 @@ const photoEl = $("#photo");
 // player state
 const P = {
   open: false,
+  opening: false, // a card preview's playlist is on its way (openCardPreview)
   preview: false, // read-only card preview: no marks/move/delete, proxies off-trip
   trip: null,
   clips: [],
@@ -1955,9 +1961,21 @@ async function openReview(t) {
 // importing it. No marks, move, or delete; proxies build off-trip (into the
 // cache), and clips stream straight off the card via the broadened clip scope.
 // `startAt` is the master of a frame clicked in the session strip (#19).
+//
+// `opening` shuts out a second click while the playlist is on its way: two
+// frames clicked in quick succession would each open the player, and whichever
+// reply came back last would decide what's on screen. The first click wins.
 async function openCardPreview(win, label, startAt = null) {
-  if (P.open) return; // same focused-strip-behind-the-player trap as openReview
+  if (P.open || P.opening) return; // same focused-strip-behind-the-player trap as openReview
   parkFocus();
+  P.opening = true;
+  try {
+    await showCardPreview(win, label, startAt);
+  } finally {
+    P.opening = false;
+  }
+}
+async function showCardPreview(win, label, startAt) {
   let pl;
   try {
     pl = await invoke("card_playlist", { start: win ? win[0] : null, end: win ? win[1] : null });
@@ -2080,11 +2098,14 @@ function resumeIndex(clips, last, fallback) {
   }
   return fallback;
 }
-// Where a card preview starts (#19). A frame clicked in the session strip
-// starts at its capture, from the beginning, as an explicit pick (dir 0): a
-// stub shows why it won't play instead of being skipped. Without one (the "+N"
-// tile, Enter/Space), or for a path not in the playlist, it starts at
-// `fallback` and steps forward past what can't play.
+// Where a card preview starts (#19): `i` is the clip a frame clicked in the
+// session strip names, so a stub there shows its "Empty clip" note rather than
+// being stepped past. Without one (the "+N" tile, a gap, Enter/Space), or for a
+// path not in the playlist, it is `fallback`, where firstPlayable has already
+// stepped past the stubs. `dir` is loadClip's: 0 for an explicit pick, 1 for
+// stepping on. loadClip reads it only after a health probe, which preview skips,
+// so today it changes nothing; it says what a probe should do if preview ever
+// runs one.
 function previewStart(clips, startAt, fallback) {
   const i = resumeIndex(clips, startAt, -1);
   return i >= 0 ? { i, dir: 0 } : { i: fallback, dir: 1 };

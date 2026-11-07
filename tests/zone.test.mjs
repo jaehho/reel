@@ -327,21 +327,22 @@ check("review: one mark reads singular", rev.markSummary([{ master: "a" }]), "1 
 check("review: no marks say so", rev.markSummary([]), "End of the trip — nothing marked.");
 
 // Card preview (#19): a frame clicked in a session's strip starts at that
-// capture, from 0 s, as an explicit pick, so a stub there says why it won't
-// play instead of being stepped past. The "+N" tile, a gap and Enter/Space
-// start at the first playable clip. The real openCardPreview, with the engine
-// faked.
+// capture, from 0 s, so a stub there shows its "Empty clip" note instead of
+// being stepped past. The "+N" tile, a gap and Enter/Space start at the first
+// playable clip. The real openCardPreview, with the engine faked.
 const cardCode = [
   ...["resumeIndex", "previewStart", "nextPlayable", "firstPlayable"].map((n) =>
     grab(new RegExp(`function ${n}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`), n)
   ),
-  grab(/async function openCardPreview\([^)]*\) \{[\s\S]*?\n\}/, "openCardPreview"),
+  ...["openCardPreview", "showCardPreview"].map((n) =>
+    grab(new RegExp(`async function ${n}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`), n)
+  ),
 ].join("\n");
 const card = (clips) => {
-  const seen = { load: null, toasts: [] };
+  const seen = { loads: [], toasts: [] };
   const node = { classList: { add() {}, remove() {} }, style: { setProperty() {} }, textContent: "", hidden: true };
   const stubs = {
-    P: { open: false, clipBase: "http://127.0.0.1:1" },
+    P: { open: false, opening: false, clipBase: "http://127.0.0.1:1" },
     parkFocus: () => {},
     invoke: async () => ({ trip: "card", clips, marks: [], last: null, watched: [] }),
     toast: (msg) => seen.toasts.push(msg),
@@ -350,7 +351,7 @@ const card = (clips) => {
     setPlayIcon: () => {},
     renderMarks: () => {},
     renderFilmstrip: () => {},
-    loadClip: (...a) => (seen.load = a),
+    loadClip: (...a) => seen.loads.push(a),
   };
   const names = Object.keys(stubs);
   const api = new Function(...names, `${cardCode}; return { openCardPreview, previewStart };`)(
@@ -365,18 +366,76 @@ const onCard = [
   { master: "/card/DCIM/DJI_0004.MP4", stub: true },
 ];
 const cp = card(onCard);
-check("card: a frame starts at its capture", json(cp.previewStart(onCard, "/card/DCIM/DJI_0003_D.JPG", 1)), json({ i: 2, dir: 0 }));
-check("card: a stub's frame is picked, not stepped past", json(cp.previewStart(onCard, "/card/DCIM/DJI_0004.MP4", 1)), json({ i: 3, dir: 0 }));
-check("card: a path not in the playlist falls back", json(cp.previewStart(onCard, "/card/DCIM/gone.MP4", 1)), json({ i: 1, dir: 1 }));
-check("card: no frame falls back", json(cp.previewStart(onCard, null, 1)), json({ i: 1, dir: 1 }));
+const at = (startAt) => cp.previewStart(onCard, startAt, 1).i;
+check("card: a frame starts at its capture", at("/card/DCIM/DJI_0003_D.JPG"), 2);
+check("card: a stub's frame is picked, not stepped past", at("/card/DCIM/DJI_0004.MP4"), 3);
+check("card: a path not in the playlist falls back", at("/card/DCIM/gone.MP4"), 1);
+check("card: no frame falls back", at(null), 1);
+// `dir` changes nothing in preview today (loadClip reads it only after a health
+// probe, which preview skips); this pins what a probe would be told.
+const dirs = ["/card/DCIM/DJI_0004.MP4", null].map((p) => cp.previewStart(onCard, p, 1).dir);
+check("card: a pick tells loadClip it's explicit, a fallback to step on", json(dirs), json([0, 1]));
 await cp.openCardPreview([1, 2], "Card", "/card/DCIM/DJI_0004.MP4");
-check("card: the clicked stub loads as an explicit pick from 0 s", json(cp.seen.load), json([3, null, 0]));
-const gap = card(onCard);
-await gap.openCardPreview([1, 2], "Card", undefined);
-check("card: a click off the frames starts past the leading stub, stepping on", json(gap.seen.load), json([1, null, 1]));
-const keys = card(onCard);
-await keys.openCardPreview([1, 2], "Card");
-check("card: so does Enter/Space", json(keys.seen.load), json([1, null, 1]));
+check("card: the picked stub's capture loads, from 0 s", json(cp.seen.loads), json([[3, null, 0]]));
+const noFrame = card(onCard);
+await noFrame.openCardPreview([1, 2], "Card");
+check("card: with no frame it loads the first playable clip", json(noFrame.seen.loads), json([[1, null, 1]]));
+// Two frames clicked before the playlist arrives open the player once, at the
+// first: the second click finds it opening.
+const quick = card(onCard);
+const first = quick.openCardPreview([1, 2], "Card", "/card/DCIM/DJI_0002.MP4");
+const second = quick.openCardPreview([1, 2], "Card", "/card/DCIM/DJI_0003_D.JPG");
+await Promise.all([first, second]);
+check("card: a second click while it opens is dropped", json(quick.seen.loads), json([[1, null, 0]]));
+
+// The strip's own wiring (#19): which capture a click or a key asks for. The
+// real sessionStrip, over fake elements whose `closest` walks up the parents.
+const stripEl = (tag, cls, text) => {
+  const e = {
+    tag,
+    classList: new Set(cls ? cls.split(" ") : []),
+    dataset: {},
+    children: [],
+    parentElement: null,
+    textContent: text ?? "",
+    append(...kids) {
+      for (const k of kids) {
+        k.parentElement = e;
+        e.children.push(k);
+      }
+    },
+    setAttribute() {},
+    closest(sel) {
+      if (!/^(\.[\w-]+)+$/.test(sel)) throw new Error(`the fake closest only matches .a.b, not ${sel}`);
+      const want = sel.slice(1).split(".");
+      for (let n = e; n; n = n.parentElement) if (want.every((c) => n.classList.has(c))) return n;
+      return null;
+    },
+  };
+  return e;
+};
+const opened = [];
+const stripStubs = {
+  el: stripEl,
+  elHTML: stripEl,
+  frameImg: () => stripEl("img", "frame"),
+  ICON_PLAY: "",
+  fmtRange: () => "",
+  openCardPreview: (win, label, startAt) => opened.push(startAt ?? null),
+};
+const sessionStrip = new Function(
+  ...Object.keys(stripStubs),
+  `${grab(/function sessionStrip\(s\) \{[\s\S]*?\n\}/, "sessionStrip")}; return sessionStrip;`
+)(...Object.values(stripStubs));
+const refs = ["/a", "/b", "/c", "/d"].map((path) => ({ path }));
+const strip = sessionStrip({ start: 1, end: 2, captures: 6, strip: refs });
+const [fa, fb, fc, , more] = strip.children;
+fa.classList.add("loaded");
+fc.classList.add("loaded"); // fb's thumbnail never loaded: it shows as a gap
+for (const target of [fc, fa, fb, more, strip]) strip.onclick({ target });
+for (const key of ["Enter", " ", "a"]) strip.onkeydown({ key, preventDefault() {} });
+check("card strip: a loaded frame asks for its capture, the rest for the start",
+  json(opened), json(["/c", "/a", null, null, null, null, null]));
 
 // Dedup (#58): the button names what the ticks would do, and the confirm names
 // the trips that lose what — the two sentences that make a prune decidable.
