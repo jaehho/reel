@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::store::now_epoch;
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -169,8 +169,20 @@ fn append(dir: &Path, line: &str) {
         let _ = fs::rename(&live, dir.join("reel.1.jsonl"));
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&live) {
-        let _ = writeln!(f, "{line}");
+        let _ = write_record(&mut f, line);
     }
+}
+
+/// Write `line` and its newline in one `write`. Two reels can append to the
+/// same file at once, and `LOG_LOCK` only orders the threads of one process.
+/// `O_APPEND` puts each `write` at the end whole, so a record sent in one piece
+/// stays on its own line. `writeln!` sends the line and the `\n` separately,
+/// and another reel's record landing between them glues the two onto one line.
+fn write_record(w: &mut impl Write, line: &str) -> io::Result<()> {
+    let mut buf = String::with_capacity(line.len() + 1);
+    buf.push_str(line);
+    buf.push('\n');
+    w.write_all(buf.as_bytes())
 }
 
 /// `1970-01-01T00:00:00Z`. Hand-rolled so the engine keeps its four-dependency
@@ -264,6 +276,38 @@ mod tests {
         let live_txt = fs::read_to_string(&live).unwrap();
         assert_eq!(live_txt.trim(), "after");
         assert!(fs::metadata(&old).unwrap().len() >= MAX_BYTES);
+    }
+
+    /// Stands in for a second reel appending to the same file: after every
+    /// `write` this process makes, the other one gets a whole record in, which
+    /// is the worst interleaving `O_APPEND` allows.
+    struct Contended(Vec<u8>);
+
+    impl Write for Contended {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            self.0.extend_from_slice(b"{\"pid\":2}\n");
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn another_reel_appending_at_once_cannot_split_a_record() {
+        let mut file = Contended(Vec::new());
+        let mine = record(0, Level::Info, "engine", "mine", None);
+        write_record(&mut file, &mine).unwrap();
+
+        let txt = String::from_utf8(file.0).unwrap();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(
+            lines,
+            [mine.as_str(), r#"{"pid":2}"#],
+            "the record and its newline go out in one write, so nothing lands between them"
+        );
     }
 
     /// The one test allowed to touch `LOG_DIR` — it's a process-wide `OnceLock`,
