@@ -8,10 +8,17 @@
 //! are ever deleted; a card file that's unimported, mismatched, or missing from
 //! the cloud stays put. Losing the only copy of footage is unrecoverable, so the
 //! cloud check aborts the whole reclaim on the first miss.
+//!
+//! "Matching" means the bytes, not the size: the local copy has to hash to the
+//! BLAKE3 its ledger row recorded when import read the card. A row from before
+//! imports hashed has nothing to compare against, so planning compares that card
+//! file with its local copy whole and records the hash when they match; until
+//! then, commit refuses it.
 
 use crate::cards::{card_panoramas, card_roots, RawPano};
 use crate::config::Config;
-use crate::ledger::Ledger;
+use crate::durable::hash_file;
+use crate::ledger::{Ledger, LedgerRow};
 use crate::media::{fileid_of, is_photo, masters_under};
 use crate::model::{ReclaimPlan, ReclaimResult, WipePhase, WipeProgress};
 use crate::rclone;
@@ -80,6 +87,30 @@ fn verify_in_cloud(
     }
 }
 
+/// What a card file's ledger row proves about its local copy.
+enum Proof {
+    /// The local copy hashes to the hash recorded when it was copied.
+    Recorded,
+    /// The row has no hash, and the card file and the local copy hash the same.
+    Matched(blake3::Hash),
+    /// Nothing shown: the hashes differ, or a file can't be read.
+    Missing,
+}
+
+fn prove(row: &LedgerRow, card: &Path, local: &Path) -> Proof {
+    let Ok(here) = hash_file(local) else {
+        return Proof::Missing;
+    };
+    match row.proof() {
+        Some(recorded) if recorded == here => Proof::Recorded,
+        Some(_) => Proof::Missing,
+        None => match hash_file(card) {
+            Ok(there) if there == here => Proof::Matched(here),
+            _ => Proof::Missing,
+        },
+    }
+}
+
 /// Work out what a reclaim would delete. `window` scopes it to one capture
 /// session (`[w0, w1]`, as the card panel offers per session); `None` considers
 /// every master on the card. With `offline` true the cloud check is skipped — the
@@ -107,12 +138,14 @@ pub fn plan_reclaim(
 
     let ledger = Ledger::load(&cfg.ledger_path());
     let mut ok: Vec<(PathBuf, u64)> = Vec::new();
+    let mut matched: Vec<(String, blake3::Hash)> = Vec::new();
     let mut cloud_rels: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut not_imported = 0usize;
     let mut not_verified = 0usize;
 
     // Match each card capture to its local copy via the ledger. Only files we can
-    // place AND whose local size agrees are eligible; the rest stay on the card.
+    // place AND whose local copy is proven to hold their bytes are eligible; the
+    // rest stay on the card.
     // The local path and cloud rel use the ledger's recorded `person/camera/base`.
     let total = files.len() as u64;
     for (i, (_, path)) in files.iter().enumerate() {
@@ -141,11 +174,37 @@ pub fn plan_reclaim(
             not_verified += 1;
             continue;
         }
+        match prove(row, path, &localf) {
+            Proof::Recorded => {}
+            Proof::Matched(h) => matched.push((fid.clone(), h)),
+            Proof::Missing => {
+                crate::log::event(
+                    crate::log::Level::Warn,
+                    "engine",
+                    "reclaim: local copy not proven to match the card",
+                    Some(serde_json::json!({
+                        "card": path.display().to_string(),
+                        "local": localf.display().to_string(),
+                    })),
+                );
+                not_verified += 1;
+                continue;
+            }
+        }
         ok.push((path.clone(), size));
         cloud_rels
             .entry(row.trip.clone())
             .or_default()
             .push(format!("{}/{}/{}", row.person, row.camera, row.base));
+    }
+
+    if !matched.is_empty() {
+        Ledger::update(&cfg.ledger_path(), |l| {
+            for (id, h) in &matched {
+                l.record_proof(id, h);
+            }
+        })
+        .map_err(|e| format!("couldn't record the verified copies: {e}"))?;
     }
 
     if ok.is_empty() {
@@ -285,12 +344,17 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
     // same camera — so swapping cards at the dialog would otherwise delete
     // never-imported footage off the new one. `clear_discarded` already re-derives
     // the content id before each delete; this is the same rule, against the ledger.
+    // A row without a hash has never had its copy compared with the card, and the
+    // content check itself is planning's, so commit refuses such a row outright.
     let ledger = Ledger::load(&cfg.ledger_path());
     let verified = |p: &Path| -> bool {
         let Ok(fid) = fileid_of(p) else { return false };
         let Some(row) = ledger.row_of(&fid) else {
             return false;
         };
+        if row.proof().is_none() {
+            return false;
+        }
         let localf = cfg
             .lib
             .join(&row.trip)

@@ -846,7 +846,8 @@ fn import_skips_clips_owned_by_another_trip() {
 
 // Lay down a card master, an identical local copy under <trip>/jaeho/<cam>/, and
 // (unless `cloud` is None) an identical cloud copy, plus the ledger row tying them
-// together. Same fill+len everywhere → byte-identical, so rclone check matches.
+// together, with the hash an import records. Same fill+len everywhere →
+// byte-identical, so rclone check matches.
 #[allow(clippy::too_many_arguments)]
 fn seed_imported(
     c: &Config,
@@ -876,9 +877,10 @@ fn seed_imported(
         );
     }
     let id = fileid_of(&card).unwrap();
+    let proof = blake3::hash(&fs::read(&card).unwrap()).to_hex();
     let mut row = fs::read_to_string(c.ledger_path()).unwrap_or_default();
     row.push_str(&format!(
-        "{id}\t{trip}\tjaeho\t{cam}\t{name}\t{len}\t{at}\tx\n"
+        "{id}\t{trip}\tjaeho\t{cam}\t{name}\t{len}\t{at}\tx\t{proof}\n"
     ));
     fs::create_dir_all(c.ledger_path().parent().unwrap()).unwrap();
     fs::write(c.ledger_path(), row).unwrap();
@@ -1329,6 +1331,10 @@ fn commit_reclaim_rechecks_identity_not_just_location() {
 
 // ---- proof before wipe: the card's bytes against the local copy's ----
 
+/// Larger than the content id's two 4 MiB samples, so a byte in the middle is
+/// one the id never reads.
+const PAST_THE_ID_SAMPLES: usize = 9 * 1024 * 1024;
+
 fn flip_byte(path: &Path, at: u64) {
     use std::os::unix::fs::FileExt;
     let f = File::options().read(true).write(true).open(path).unwrap();
@@ -1367,6 +1373,99 @@ fn import_read_back_refuses_a_copy_that_differs_from_the_card() {
         Ledger::load(&c.ledger_path()).rows.is_empty(),
         "the bad copy is never recorded"
     );
+}
+
+#[test]
+fn the_wipe_gate_catches_a_local_copy_that_changed_after_import() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    touch(
+        &dcim.join("DJI_0001.MP4"),
+        0xA1,
+        PAST_THE_ID_SAMPLES,
+        1_700_000_000,
+    );
+    touch(&dcim.join("DJI_0002.MP4"), 0xB2, 2_000_000, 1_700_000_300);
+    let c = cfg(&lib, &state, Some(dcim.clone()));
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |_| {}).unwrap();
+
+    // Same size, same content id: only the bytes in the middle changed.
+    flip_byte(
+        &lib.join("bali/jaeho/dji/DJI_0001.MP4"),
+        PAST_THE_ID_SAMPLES as u64 / 2,
+    );
+
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(
+        plan.files,
+        vec![dcim.join("DJI_0002.MP4").display().to_string()],
+        "only the clip whose local copy still matches the card is planned"
+    );
+    assert_eq!(plan.not_verified, 1);
+}
+
+#[test]
+fn the_wipe_gate_refuses_a_legacy_row_until_card_and_copy_are_compared() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let c = cfg(&lib, &state, Some(dcim.clone()));
+
+    // Rows recorded before imports hashed anything: the eight columns, no hash.
+    // DJI_0001's local copy is whole; DJI_0002's differs from its card file in a
+    // byte the content id never reads.
+    let mut rows = String::new();
+    for (name, fill, at) in [
+        ("DJI_0001.MP4", 0xA1, 1_700_000_000),
+        ("DJI_0002.MP4", 0xB2, 1_700_000_300),
+    ] {
+        let card = dcim.join(name);
+        let local = lib.join("bali/jaeho/dji").join(name);
+        touch(&card, fill, PAST_THE_ID_SAMPLES, at);
+        touch(&local, fill, PAST_THE_ID_SAMPLES, at);
+        let id = fileid_of(&card).unwrap();
+        rows.push_str(&format!(
+            "{id}\tbali\tjaeho\tdji\t{name}\t{PAST_THE_ID_SAMPLES}\t{at}\tx\n"
+        ));
+    }
+    flip_byte(
+        &lib.join("bali/jaeho/dji/DJI_0002.MP4"),
+        PAST_THE_ID_SAMPLES as u64 / 2,
+    );
+    fs::write(c.ledger_path(), rows).unwrap();
+    let (one, two) = (dcim.join("DJI_0001.MP4"), dcim.join("DJI_0002.MP4"));
+
+    let res =
+        reel_core::commit_reclaim(&c, &[one.display().to_string(), two.display().to_string()])
+            .expect("commit ok");
+    assert_eq!(res.deleted, 0, "a row with no recorded hash clears nothing");
+    assert!(one.exists() && two.exists());
+
+    // Planning compares each legacy clip's card file with its local copy whole.
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files, vec![one.display().to_string()]);
+    assert_eq!(plan.not_verified, 1, "DJI_0002's copy is not the card's");
+
+    // The match is recorded, so the gate now passes DJI_0001 and only it.
+    let ledger = fs::read_to_string(c.ledger_path()).unwrap();
+    let hash_of = |name: &str| {
+        ledger
+            .lines()
+            .find(|l| l.contains(name))
+            .and_then(|l| l.split('\t').nth(8))
+            .map(str::to_string)
+    };
+    let whole = blake3::hash(&fs::read(&one).unwrap()).to_hex().to_string();
+    assert_eq!(hash_of("DJI_0001.MP4"), Some(whole));
+    assert_eq!(hash_of("DJI_0002.MP4"), None);
+    let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
+    assert_eq!(res.deleted, 1);
+    assert!(!one.exists() && two.exists());
 }
 
 // ---- review: playlist, marks, clip server ----

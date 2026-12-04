@@ -97,11 +97,7 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   verifies them with `rclone check`, and only then records `share=shared` — so a
   trip reads ✓ Shared and its card sessions turn safe-to-clear on proof, never
   before.
-- [x] **4 — Space**: reclaim the card (delete masters that are verified-imported
-  **and** cloud-confirmed, per session or whole-card) and **archive** a trip (free
-  its local raw once every master is in the cloud, keeping clips/marks). Both gate
-  a live cloud check behind an explicit confirm; card deletes are guarded to card
-  paths, and archive re-verifies before freeing the only local copies.
+- [x] **4 — Space**: reclaim the card (delete masters that are verified-imported **and** cloud-confirmed, per session or whole-card) and **archive** a trip (free its local raw once every master is in the cloud, keeping clips/marks). Both gate a live cloud check behind an explicit confirm; card deletes are guarded to card paths, and archive re-verifies before freeing the only local copies. Verified-imported means the bytes: import hashes each clip with BLAKE3 as it comes off the card, syncs the copy to disk and reads it back to the same hash before the ledger records it, and a reclaim re-hashes the local copy against that record. A clip imported before hashing has its card file and local copy compared whole the first time a reclaim considers it, and stays on the card if they differ.
 - [x] **5 — Packaging**: `reel-git` on the AUR (plain `cargo build` — the frontend
   embeds, so no tauri-cli/npm), a `.desktop` launcher + icons. Recipe and
   publish/update flow in `packaging/`.

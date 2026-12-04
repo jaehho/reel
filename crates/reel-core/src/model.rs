@@ -702,7 +702,8 @@ pub struct ReclaimPlan {
     pub trips: Vec<String>,
     /// Card masters with no import record — left on the card.
     pub not_imported: usize,
-    /// Imported, but the local copy is missing or a different size — left alone.
+    /// Imported, but the local copy is missing, a different size, or not proven to
+    /// hold the card file's bytes — left alone.
     pub not_verified: usize,
     /// The cloud check was skipped (offline reclaim).
     pub offline: bool,
