@@ -1569,6 +1569,34 @@ fn commit_reclaim_refuses_a_swapped_card_whose_clip_has_a_proof_of_its_own() {
     assert!(card.exists());
 }
 
+#[test]
+fn commit_reclaim_refuses_a_swapped_card_whose_clip_shares_the_planned_local_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("DJI_0001.MP4");
+    let c = cfg(&lib, &state, Some(dcim));
+
+    // Two cards from one camera, each with a DJI_0001.MP4 of one size, both
+    // imported into bali: the second import wrote over the first one's local copy.
+    touch(&card, 0xA1, 2_000_000, 1_700_000_000);
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |_| {}).unwrap();
+    let card1 = fs::read(&card).unwrap();
+    touch(&card, 0xB2, 2_000_000, 1_700_100_000);
+    reel_core::import_window(&c, "bali", 1_700_100_000, 1_700_100_000, |_| {}).unwrap();
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files, vec![card.display().to_string()]);
+
+    // Card 1 goes back in at the dialog. Its row points at the same local copy,
+    // unchanged since the plan, which holds card 2's clip, not card 1's.
+    fs::write(&card, &card1).unwrap();
+    let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
+    assert_eq!(res.deleted, 0, "card 1's clip is not the one planned");
+    assert!(card.exists());
+}
+
 /// A card holding `DJI_0001.MP4`, larger than the content id's samples, imported
 /// into "bali" and then changed in the middle of its local copy.
 fn imported_then_changed_locally() -> (tempfile::TempDir, Config, PathBuf, PathBuf) {
