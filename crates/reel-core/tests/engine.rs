@@ -1376,6 +1376,37 @@ fn import_read_back_refuses_a_copy_that_differs_from_the_card() {
 }
 
 #[test]
+fn an_import_that_stops_partway_keeps_the_proofs_it_made() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let (one, two) = (dcim.join("DJI_0001.MP4"), dcim.join("DJI_0002.MP4"));
+    touch(&one, 0xA1, 2_000_000, 1_700_000_000);
+    touch(&two, 0xB2, 2_000_000, 1_700_000_300);
+    let c = cfg(&lib, &state, Some(dcim.clone()));
+
+    // DJI_0001 is copied and proven; DJI_0002's copy then fails its read-back.
+    let partial = lib.join("bali/jaeho/dji/DJI_0002.partial");
+    let res = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |p| {
+        if p.file == "DJI_0002.MP4" && p.bytes_done == p.bytes_total {
+            flip_byte(&partial, 1_000_000);
+        }
+    });
+    assert!(res.is_err());
+
+    let led = Ledger::load(&c.ledger_path());
+    assert_eq!(
+        led.row_of(&fileid_of(&one).unwrap())
+            .and_then(|r| r.proof()),
+        Some(blake3::hash(&fs::read(&one).unwrap())),
+        "the clip proven before the failure keeps its proof"
+    );
+    assert!(led.row_of(&fileid_of(&two).unwrap()).is_none());
+}
+
+#[test]
 fn the_wipe_gate_catches_a_local_copy_that_changed_after_import() {
     let d = tempfile::tempdir().unwrap();
     let lib = d.path().join("Videos");

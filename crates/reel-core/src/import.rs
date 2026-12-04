@@ -174,12 +174,22 @@ pub fn import_window(
     // The card scan just read these ids; unchanged files are not hashed again.
     // The destination check below still hashes directly.
     let mut ids = IdCache::load(cfg);
-    // Rows to record. Collected and merged in once at the end: the copy loop below
-    // moves gigabytes, and holding the ledger across it would let our stale copy
-    // overwrite a delete's tombstoning that landed in the meantime. The local
-    // `ledger` stays updated too, so the planning loop's dedup checks still see
-    // what we've already claimed in this run.
-    let mut new_rows: Vec<LedgerRow> = Vec::new();
+    // Rows go into the ledger on disk one clip at a time, each as soon as its clip
+    // is proven, through `Ledger::update`: the copy loop below moves gigabytes, and
+    // holding the ledger across it would let our stale copy overwrite a delete's
+    // tombstoning that landed in the meantime, while an import that stops partway
+    // still keeps the proofs it already made. The local `ledger` stays updated
+    // too, so the planning loop's dedup checks still see what we've already claimed
+    // in this run.
+    let record = |rows: &[LedgerRow]| {
+        Ledger::update(&cfg.ledger_path(), |l| {
+            for row in rows {
+                l.upsert(row.clone());
+            }
+        })
+        .map_err(|e| format!("couldn't write ledger: {e}"))
+    };
+    let mut here_rows: Vec<LedgerRow> = Vec::new();
 
     // Plan: which in-window masters are new here, already here, or another trip's.
     let mut jobs: Vec<Job> = Vec::new();
@@ -237,7 +247,7 @@ pub fn import_window(
             // compares the card file and this copy whole before trusting the row.
             let row = ledger_row(&fileid, trip, &cfg.user, kind.dir(), &base, bytes, at, None);
             ledger.upsert(row.clone());
-            new_rows.push(row);
+            here_rows.push(row);
             skipped_here += 1;
             continue;
         }
@@ -253,6 +263,9 @@ pub fn import_window(
     }
 
     ids.save();
+    if !here_rows.is_empty() {
+        record(&here_rows)?;
+    }
 
     let grand_total: u64 = jobs.iter().map(|j| j.bytes).sum();
     let file_count = jobs.len();
@@ -271,7 +284,7 @@ pub fn import_window(
             &mut on,
         )
         .map_err(|e| format!("copy failed for {}: {e}", job.base))?;
-        new_rows.push(ledger_row(
+        record(&[ledger_row(
             &job.fileid,
             trip,
             &cfg.user,
@@ -280,20 +293,13 @@ pub fn import_window(
             job.bytes,
             job.at,
             Some(&proof),
-        ));
+        )])?;
         copied += 1;
         if is_photo(&job.src) {
             photos += 1;
         }
         copied_bytes += job.bytes;
     }
-
-    Ledger::update(&cfg.ledger_path(), |l| {
-        for row in &new_rows {
-            l.upsert(row.clone());
-        }
-    })
-    .map_err(|e| format!("couldn't write ledger: {e}"))?;
 
     Ok(ImportResult {
         trip: trip.to_string(),
