@@ -17,7 +17,7 @@ pub(crate) fn sync_file(f: &File, path: &Path) -> io::Result<()> {
     let _ = path;
     f.sync_all()?;
     #[cfg(test)]
-    journal::file_synced(f);
+    journal::file_synced(f, path);
     Ok(())
 }
 
@@ -68,25 +68,34 @@ pub(crate) fn hash_from_disk(path: &Path) -> io::Result<blake3::Hash> {
 #[cfg(test)]
 pub(crate) mod journal {
     //! What this thread made durable, and a power cut that keeps only that. The
-    //! model is a filesystem that loses what was not synced: a file whose bytes
-    //! were never synced comes back at its full size but zeroed (the outcome a
-    //! size check cannot tell from the real thing), and a synced file is lost
-    //! when a directory on its path was not synced after it.
+    //! model is a filesystem that loses what was not synced. A file sync makes the
+    //! bytes the file holds at that moment durable, and a directory sync makes the
+    //! names the directory holds at that moment durable. After the cut, a file whose
+    //! bytes differ from its last sync, or were never synced, comes back at its full
+    //! size but zeroed (the outcome a size check cannot tell from the real thing). A
+    //! file whose name is not in its directory's last synced listing goes back to
+    //! the name that listing gave it (a rename that was never made durable), or is
+    //! lost when the listing never held it, and so is everything under a directory
+    //! whose own name was never made durable.
 
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::fs::{self, File};
     use std::io;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
+    /// A file or directory, by `(dev, ino)`: a rename keeps the inode, so what was
+    /// synced follows the file to its new name.
+    type Inode = (u64, u64);
+
     #[derive(Default)]
     struct Journal {
-        clock: u64,
-        /// `(dev, ino)` → when its bytes were last synced. Keyed by inode, not
-        /// path, because a rename keeps the synced bytes under a new name.
-        files: HashMap<(u64, u64), u64>,
-        dirs: HashMap<PathBuf, u64>,
+        /// Each file's length and BLAKE3 at its last sync.
+        files: HashMap<Inode, (u64, blake3::Hash)>,
+        /// Each directory's entries, name → inode, at its last sync.
+        dirs: HashMap<PathBuf, HashMap<OsString, Inode>>,
         crash_under: Option<PathBuf>,
         crashed: bool,
     }
@@ -97,6 +106,10 @@ pub(crate) mod journal {
 
     fn canon(p: &Path) -> PathBuf {
         p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+    }
+
+    fn inode(m: &fs::Metadata) -> Inode {
+        (m.dev(), m.ino())
     }
 
     /// Forget what was recorded on this thread and clear any armed crash.
@@ -127,50 +140,80 @@ pub(crate) mod journal {
         })
     }
 
-    pub(super) fn file_synced(f: &File) {
-        let Ok(m) = f.metadata() else { return };
-        JOURNAL.with(|j| {
-            let mut j = j.borrow_mut();
-            j.clock += 1;
-            let at = j.clock;
-            j.files.insert((m.dev(), m.ino()), at);
-        });
+    pub(super) fn file_synced(f: &File, path: &Path) {
+        let m = f.metadata().unwrap();
+        assert_eq!(
+            inode(&fs::metadata(path).unwrap()),
+            inode(&m),
+            "a file is synced through the path it was opened at"
+        );
+        let content = (m.len(), super::hash_file(path).unwrap());
+        JOURNAL.with(|j| j.borrow_mut().files.insert(inode(&m), content));
     }
 
     pub(super) fn dir_synced(dir: &Path) {
-        let dir = canon(dir);
-        JOURNAL.with(|j| {
-            let mut j = j.borrow_mut();
-            j.clock += 1;
-            let at = j.clock;
-            j.dirs.insert(dir, at);
-        });
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        // Another thread's temp file can go between the listing and its stat.
+        let names = entries
+            .filter_map(|e| {
+                let e = e.ok()?;
+                Some((e.file_name(), inode(&e.metadata().ok()?)))
+            })
+            .collect();
+        JOURNAL.with(|j| j.borrow_mut().dirs.insert(canon(dir), names));
     }
 
     /// Cut the power: every file under `root` keeps only what was synced.
     pub fn power_cut(root: &Path) {
         let root = canon(root);
-        let files: Vec<(PathBuf, fs::Metadata)> = walkdir::WalkDir::new(&root)
+        let files: Vec<PathBuf> = walkdir::WalkDir::new(&root)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
-            .filter_map(|e| Some((e.path().to_path_buf(), e.metadata().ok()?)))
+            .map(|e| e.path().to_path_buf())
             .collect();
         JOURNAL.with(|j| {
             let j = j.borrow();
-            for (path, meta) in files {
-                match j.files.get(&(meta.dev(), meta.ino())) {
-                    None => fs::write(&path, vec![0u8; meta.len() as usize]).unwrap(),
-                    Some(&synced) => {
-                        let named = path
-                            .ancestors()
-                            .skip(1)
-                            .take_while(|d| d.starts_with(&root))
-                            .all(|d| j.dirs.get(d).is_some_and(|&at| at > synced));
-                        if !named {
+            let named = |p: &Path, dir: &Path| {
+                let synced = j.dirs.get(dir)?;
+                let name = p.file_name()?;
+                Some(synced.get(name) == Some(&inode(&fs::metadata(p).ok()?)))
+            };
+            for path in files {
+                let Some(dir) = path.parent() else { continue };
+                let reachable = dir
+                    .ancestors()
+                    .take_while(|d| *d != root)
+                    .all(|d| d.parent().is_some_and(|up| named(d, up) == Some(true)));
+                if !reachable {
+                    fs::remove_file(&path).unwrap();
+                    continue;
+                }
+                let meta = fs::metadata(&path).unwrap();
+                let mut at = path.clone();
+                if named(&path, dir) != Some(true) {
+                    let was = j.dirs.get(dir).and_then(|names| {
+                        names
+                            .iter()
+                            .find(|(_, &ino)| ino == inode(&meta))
+                            .map(|(name, _)| dir.join(name))
+                    });
+                    match was {
+                        Some(old) => {
+                            fs::rename(&path, &old).unwrap();
+                            at = old;
+                        }
+                        None => {
                             fs::remove_file(&path).unwrap();
+                            continue;
                         }
                     }
+                }
+                let now = (meta.len(), super::hash_file(&at).unwrap());
+                if j.files.get(&inode(&meta)) != Some(&now) {
+                    fs::write(&at, vec![0u8; meta.len() as usize]).unwrap();
                 }
             }
         });
