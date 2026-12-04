@@ -153,6 +153,7 @@ fn main() {
             commands::share_trip,
             commands::plan_reclaim,
             commands::commit_reclaim,
+            commands::recopy_from_card,
             commands::plan_archive,
             commands::commit_archive,
             commands::review_playlist,
