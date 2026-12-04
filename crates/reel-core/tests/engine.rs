@@ -364,6 +364,26 @@ fn ledger_round_trips() {
 }
 
 #[test]
+fn a_ledger_row_without_a_hash_saves_back_unchanged() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("imported.tsv");
+    let proof = blake3::hash(b"clip").to_hex();
+    let tsv = format!(
+        "1-aa\tbali\tjaeho\tdji\tDJI_0001.MP4\t1\t1700000000\tx\n\
+         2-bb\tbali\tjaeho\tdji\tDJI_0002.MP4\t2\t1700000300\tx\t{proof}\n"
+    );
+    fs::write(&p, &tsv).unwrap();
+    let l = Ledger::load(&p);
+    assert!(l.row_of("1-aa").unwrap().proof().is_none());
+    assert_eq!(
+        l.row_of("2-bb").unwrap().proof(),
+        Some(blake3::hash(b"clip"))
+    );
+    l.save(&p).unwrap();
+    assert_eq!(fs::read_to_string(&p).unwrap(), tsv);
+}
+
+#[test]
 fn scans_card_into_sessions_with_owners() {
     let d = tempfile::tempdir().unwrap();
     let lib = d.path().join("Videos");
@@ -472,6 +492,7 @@ fn a_trips_cover_id_comes_from_the_ledger_not_a_rehash() {
             bytes: "4096".into(),
             captured: "1700000000".into(),
             imported_at: "0".into(),
+            blake3: String::new(),
         });
     })
     .unwrap();
@@ -775,10 +796,14 @@ fn imports_a_window_into_a_trip() {
         "no temp left behind"
     );
 
-    // Ledger now records both clips as bali's.
+    // Ledger now records both clips as bali's, each with its card bytes' hash.
     let led = Ledger::load(&c.ledger_path());
     let id = fileid_of(&dcim.join("DJI_0001.MP4")).unwrap();
     assert_eq!(led.trip_of(&id).as_deref(), Some("bali"));
+    assert_eq!(
+        led.row_of(&id).unwrap().proof(),
+        Some(blake3::hash(&fs::read(dcim.join("DJI_0001.MP4")).unwrap()))
+    );
 
     // Re-import is idempotent: nothing new, both already here.
     let again = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |_| {})
@@ -1299,6 +1324,48 @@ fn commit_reclaim_rechecks_identity_not_just_location() {
     assert!(
         planned.exists(),
         "never-imported footage survives a stale plan"
+    );
+}
+
+// ---- proof before wipe: the card's bytes against the local copy's ----
+
+fn flip_byte(path: &Path, at: u64) {
+    use std::os::unix::fs::FileExt;
+    let f = File::options().read(true).write(true).open(path).unwrap();
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, at).unwrap();
+    f.write_all_at(&[b[0] ^ 0xFF], at).unwrap();
+}
+
+#[test]
+fn import_read_back_refuses_a_copy_that_differs_from_the_card() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    touch(&dcim.join("DJI_0001.MP4"), 0xA1, 2_000_000, 1_700_000_000);
+    let c = cfg(&lib, &state, Some(dcim.clone()));
+
+    // The last chunk is written: corrupt the copy before anything reads it back.
+    let partial = lib.join("bali/jaeho/dji/DJI_0001.partial");
+    let res = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |p| {
+        if p.bytes_done == p.bytes_total {
+            flip_byte(&partial, 1_000_000);
+        }
+    });
+
+    assert!(
+        res.is_err(),
+        "a local copy that differs from the card fails the import"
+    );
+    assert!(
+        !lib.join("bali/jaeho/dji/DJI_0001.MP4").exists(),
+        "the bad copy never takes the clip's name"
+    );
+    assert!(
+        Ledger::load(&c.ledger_path()).rows.is_empty(),
+        "the bad copy is never recorded"
     );
 }
 
@@ -4555,6 +4622,7 @@ fn concurrent_state_updates_dont_lose_rows() {
                         bytes: "1".into(),
                         captured: "0".into(),
                         imported_at: "0".into(),
+                        blake3: String::new(),
                     })
                 })
                 .unwrap();
@@ -4734,6 +4802,7 @@ fn an_archived_trip_keeps_its_cover_and_dates() {
                 bytes: "2000000".into(),
                 captured: at.to_string(),
                 imported_at: "0".into(),
+                blake3: String::new(),
             });
         }
     })

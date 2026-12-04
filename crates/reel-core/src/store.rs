@@ -400,7 +400,7 @@ pub(crate) fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
         f.write_all(body.as_bytes()).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })?;
-        f.sync_all().inspect_err(|_| {
+        crate::durable::sync_file(&f, &tmp).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })?;
     }
@@ -410,9 +410,7 @@ pub(crate) fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
     // Best-effort: not every filesystem allows opening a directory for sync, and a
     // failure here costs durability of the rename, not correctness of the content.
     if let Some(parent) = path.parent() {
-        if let Ok(d) = fs::File::open(parent) {
-            let _ = d.sync_all();
-        }
+        let _ = crate::durable::sync_dir(parent);
     }
     Ok(())
 }

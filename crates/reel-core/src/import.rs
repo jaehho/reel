@@ -3,12 +3,18 @@
 //! preserve each clip's capture time. Pure engine — progress is reported through
 //! a callback, so the GUI layer can stream it without reel-core taking a UI dep.
 //!
+//! A clip is recorded only once its bytes are proven on disk: hashed with BLAKE3
+//! as they come off the card, synced, read back from the disk to the same hash,
+//! and its new name synced into its directory. The hash goes in the ledger, where
+//! the wipe gate (`wipe.rs`) checks it before the card copy can be deleted.
+//!
 //! Scope note: this copies masters only. The cameras' native `.LRF`/`.LRV`
 //! proxies stay a separate step; the shared-cloud push that marks a trip "shared"
 //! lives in `push.rs` and runs as its own action after import.
 
 use crate::cards::card_roots;
 use crate::config::Config;
+use crate::durable;
 use crate::idcache::IdCache;
 use crate::ledger::{Ledger, LedgerRow, Tombstones};
 use crate::media::{fileid_of, is_photo, kind_of, masters_under};
@@ -44,6 +50,7 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ledger_row(
     id: &str,
     trip: &str,
@@ -52,6 +59,7 @@ fn ledger_row(
     base: &str,
     bytes: u64,
     at: i64,
+    proof: Option<&blake3::Hash>,
 ) -> LedgerRow {
     LedgerRow {
         id: id.to_string(),
@@ -62,6 +70,7 @@ fn ledger_row(
         bytes: bytes.to_string(),
         captured: at.to_string(),
         imported_at: now_epoch().to_string(),
+        blake3: proof.map(|h| h.to_hex().to_string()).unwrap_or_default(),
     }
 }
 
@@ -78,20 +87,25 @@ struct Job {
 }
 
 /// Copy `src` → `dest` through a temp sibling (so an interrupted copy never looks
-/// complete), preserving mtime, ticking `on` every chunk.
+/// complete), preserving mtime, ticking `on` every chunk. Returns the BLAKE3 of
+/// the bytes read off the card, once the copy on disk is proven to hash the same
+/// and its name is durable everywhere up to `lib`.
 #[allow(clippy::too_many_arguments)]
 fn copy_clip(
     job: &Job,
+    lib: &Path,
     file_index: usize,
     file_count: usize,
     base_done: u64,
     grand_total: u64,
     on: &mut impl FnMut(ImportProgress),
-) -> io::Result<()> {
-    if let Some(parent) = job.dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+) -> io::Result<blake3::Hash> {
+    let Some(dir) = job.dest.parent() else {
+        return Err(io::Error::other("a clip's destination has no folder"));
+    };
+    fs::create_dir_all(dir)?;
     let tmp = job.dest.with_extension("partial");
+    let mut hasher = blake3::Hasher::new();
     {
         let mut r = File::open(&job.src)?;
         let mut w = File::create(&tmp)?;
@@ -102,6 +116,7 @@ fn copy_clip(
             if n == 0 {
                 break;
             }
+            hasher.update(&buf[..n]);
             w.write_all(&buf[..n])?;
             done += n as u64;
             on(ImportProgress {
@@ -114,15 +129,24 @@ fn copy_clip(
                 total_bytes: grand_total,
             });
         }
-        w.flush()?;
+        // Capture time rides on mtime; keep it so the imported clip still clusters
+        // and sorts like it did on the card.
+        if let Ok(mt) = fs::metadata(&job.src).and_then(|m| m.modified()) {
+            let _ = w.set_modified(mt);
+        }
+        durable::sync_file(&w, &tmp)?;
     }
-    // Capture time rides on mtime; keep it so the imported clip still clusters and
-    // sorts like it did on the card.
-    if let Ok(mt) = fs::metadata(&job.src).and_then(|m| m.modified()) {
-        let f = File::options().write(true).open(&tmp)?;
-        let _ = f.set_modified(mt);
+    let copied = hasher.finalize();
+    if durable::hash_from_disk(&tmp)? != copied {
+        let _ = fs::remove_file(&tmp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the copy on disk doesn't match the card",
+        ));
     }
-    fs::rename(&tmp, &job.dest)
+    fs::rename(&tmp, &job.dest)?;
+    durable::sync_dirs_up_to(dir, lib)?;
+    Ok(copied)
 }
 
 /// Copy every master captured in `[w0, w1]` on the inserted card into `trip`,
@@ -209,7 +233,9 @@ pub fn import_window(
             && fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == bytes
             && fileid_of(&dest).ok().as_deref() == Some(fileid.as_str())
         {
-            let row = ledger_row(&fileid, trip, &cfg.user, kind.dir(), &base, bytes, at);
+            // Nothing was copied, so there is no proof to record: the wipe gate
+            // compares the card file and this copy whole before trusting the row.
+            let row = ledger_row(&fileid, trip, &cfg.user, kind.dir(), &base, bytes, at, None);
             ledger.upsert(row.clone());
             new_rows.push(row);
             skipped_here += 1;
@@ -235,8 +261,16 @@ pub fn import_window(
     let mut copied_bytes = 0u64;
 
     for (i, job) in jobs.iter().enumerate() {
-        copy_clip(job, i + 1, file_count, copied_bytes, grand_total, &mut on)
-            .map_err(|e| format!("copy failed for {}: {e}", job.base))?;
+        let proof = copy_clip(
+            job,
+            &cfg.lib,
+            i + 1,
+            file_count,
+            copied_bytes,
+            grand_total,
+            &mut on,
+        )
+        .map_err(|e| format!("copy failed for {}: {e}", job.base))?;
         new_rows.push(ledger_row(
             &job.fileid,
             trip,
@@ -245,6 +279,7 @@ pub fn import_window(
             &job.base,
             job.bytes,
             job.at,
+            Some(&proof),
         ));
         copied += 1;
         if is_photo(&job.src) {
@@ -268,4 +303,103 @@ pub fn import_window(
         skipped_other,
         photos,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable::journal;
+    use std::time::Duration;
+
+    const AT: i64 = 1_700_000_000;
+
+    /// A card holding one clip, and an empty library and state folder.
+    fn card_with_one_clip() -> (tempfile::TempDir, Config, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let dcim = d.path().join("card/DCIM");
+        fs::create_dir_all(&dcim).unwrap();
+        let card = dcim.join("DJI_0001.MP4");
+        fs::write(&card, vec![0xA1u8; 2_000_000]).unwrap();
+        File::options()
+            .write(true)
+            .open(&card)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(AT as u64))
+            .unwrap();
+        let cfg = Config {
+            lib: d.path().join("Videos"),
+            remote: "test:cloud".into(),
+            user: "jaeho".into(),
+            state_dir: d.path().join("state"),
+            cache_dir: d.path().join("cache"),
+            session_gap: 21600,
+            dji_sd: Some(dcim),
+            gopro_sd: None,
+            media_user: "jaeho".into(),
+        };
+        (d, cfg, card)
+    }
+
+    fn local_copy(cfg: &Config, row: &LedgerRow) -> PathBuf {
+        cfg.lib
+            .join(&row.trip)
+            .join(&row.person)
+            .join(&row.camera)
+            .join(&row.base)
+    }
+
+    fn assert_every_row_holds_the_card_bytes(cfg: &Config, card: &Path) {
+        let want = fs::read(card).unwrap();
+        for row in Ledger::load(&cfg.ledger_path()).rows {
+            assert!(
+                fs::read(local_copy(cfg, &row)).ok() == Some(want.clone()),
+                "the ledger records {} but its bytes did not survive the cut",
+                row.base
+            );
+        }
+    }
+
+    #[test]
+    fn a_power_cut_right_after_import_leaves_every_recorded_clip_whole() {
+        let (_d, cfg, card) = card_with_one_clip();
+        journal::reset();
+        import_window(&cfg, "bali", AT, AT, |_| {}).unwrap();
+        journal::power_cut(&cfg.lib);
+
+        assert_every_row_holds_the_card_bytes(&cfg, &card);
+        let plan = crate::wipe::plan_reclaim(&cfg, None, true, |_| {}).unwrap();
+        let want = fs::read(&card).unwrap();
+        let ledger = Ledger::load(&cfg.ledger_path());
+        for f in &plan.files {
+            let row = ledger.row_of(&fileid_of(Path::new(f)).unwrap()).unwrap();
+            assert!(
+                fs::read(local_copy(&cfg, row)).unwrap() == want,
+                "the wipe plan would delete {f} with no whole copy left"
+            );
+        }
+    }
+
+    #[test]
+    fn a_power_cut_between_copy_and_fsync_records_nothing() {
+        let (_d, cfg, card) = card_with_one_clip();
+        journal::reset();
+        journal::crash_at_first_sync_under(&cfg.lib);
+        let cut = import_window(&cfg, "bali", AT, AT, |_| {});
+        journal::power_cut(&cfg.lib);
+
+        assert!(
+            Ledger::load(&cfg.ledger_path()).rows.is_empty(),
+            "a clip whose bytes never reached the disk was recorded"
+        );
+        assert!(cut.is_err(), "the import stops at the cut");
+        assert!(
+            !cfg.lib.join("bali/jaeho/dji/DJI_0001.MP4").exists(),
+            "an unsynced copy never takes the clip's name"
+        );
+
+        journal::reset();
+        let again = import_window(&cfg, "bali", AT, AT, |_| {}).unwrap();
+        assert_eq!(again.copied, 1, "the next import copies the clip again");
+        assert_every_row_holds_the_card_bytes(&cfg, &card);
+    }
 }

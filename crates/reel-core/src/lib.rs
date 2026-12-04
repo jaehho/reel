@@ -12,6 +12,7 @@ pub mod cards;
 pub mod config;
 pub mod cut;
 pub mod dedup;
+mod durable;
 pub mod edit;
 pub mod idcache;
 pub mod import;

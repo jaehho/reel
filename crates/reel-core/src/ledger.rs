@@ -1,5 +1,7 @@
 //! The import ledger: content-id → trip that already owns each clip. Kept in the
-//! same TSV the original script used, so the two stay interoperable.
+//! same TSV the original script used, so the two stay interoperable: its eight
+//! columns come first, and the ninth, the BLAKE3 proof, is written only on rows
+//! that have one, so a row from before it reads and saves back unchanged.
 
 use std::collections::HashSet;
 use std::fs;
@@ -16,6 +18,17 @@ pub struct LedgerRow {
     pub bytes: String,
     pub captured: String,
     pub imported_at: String,
+    /// BLAKE3 of the whole clip, in hex, once its local copy has been shown to
+    /// hold the card file's bytes. Empty on rows from before imports hashed and on
+    /// files that never came off a card, and the wipe gate refuses those.
+    pub blake3: String,
+}
+
+impl LedgerRow {
+    /// The recorded proof, if this row has a well-formed one.
+    pub fn proof(&self) -> Option<blake3::Hash> {
+        blake3::Hash::from_hex(&self.blake3).ok()
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +59,7 @@ impl Ledger {
                         bytes: field(&f, 5),
                         captured: field(&f, 6),
                         imported_at: field(&f, 7),
+                        blake3: field(&f, 8),
                     });
                 }
             }
@@ -85,6 +99,16 @@ impl Ledger {
         self.rows.push(row);
     }
 
+    /// Record `proof` on the row for `id` if that row has none yet: the card
+    /// file and the local copy were hashed whole and matched.
+    pub fn record_proof(&mut self, id: &str, proof: &blake3::Hash) {
+        if let Some(r) = self.rows.iter_mut().find(|r| r.id == id) {
+            if r.proof().is_none() {
+                r.blake3 = proof.to_hex().to_string();
+            }
+        }
+    }
+
     /// Write the ledger back as the same TSV the script reads. Atomic: a temp
     /// sibling is written and renamed, so a crash mid-write can't truncate it.
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -94,9 +118,14 @@ impl Ledger {
         let mut s = String::new();
         for r in &self.rows {
             s.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.id, r.trip, r.person, r.camera, r.base, r.bytes, r.captured, r.imported_at
             ));
+            if !r.blake3.is_empty() {
+                s.push('\t');
+                s.push_str(&r.blake3);
+            }
+            s.push('\n');
         }
         crate::store::write_atomic(path, &s)
     }
