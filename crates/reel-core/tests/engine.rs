@@ -937,7 +937,8 @@ fn reclaims_verified_pooled_card_files() {
     assert_eq!(plan.bytes, 5_000_000);
     assert_eq!(plan.trips, vec!["bali".to_string()]);
     assert_eq!(plan.not_imported, 0);
-    assert_eq!(plan.not_verified, 0);
+    assert_eq!(plan.missing_locally, 0);
+    assert!(plan.mismatched.is_empty());
     assert!(
         phases.contains(&reel_core::WipePhase::Verify),
         "the cloud check ran"
@@ -1010,9 +1011,11 @@ fn reclaim_skips_unimported_and_mismatched() {
     assert!(plan.files[0].ends_with("DJI_0001.MP4"));
     assert_eq!(plan.not_imported, 1, "DJI_0002 has no ledger row");
     assert_eq!(
-        plan.not_verified, 1,
+        plan.mismatched,
+        vec![dcim.join("DJI_0003.MP4").display().to_string()],
         "DJI_0003's local copy is a different size"
     );
+    assert_eq!(plan.missing_locally, 0);
     assert!(plan.offline);
 }
 
@@ -1356,7 +1359,7 @@ fn import_read_back_refuses_a_copy_that_differs_from_the_card() {
     // The last chunk is written: corrupt the copy before anything reads it back.
     let partial = lib.join("bali/jaeho/dji/DJI_0001.partial");
     let res = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |p| {
-        if p.bytes_done == p.bytes_total {
+        if p.checking {
             flip_byte(&partial, 1_000_000);
         }
     });
@@ -1390,7 +1393,7 @@ fn an_import_that_stops_partway_keeps_the_proofs_it_made() {
     // DJI_0001 is copied and proven; DJI_0002's copy then fails its read-back.
     let partial = lib.join("bali/jaeho/dji/DJI_0002.partial");
     let res = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |p| {
-        if p.file == "DJI_0002.MP4" && p.bytes_done == p.bytes_total {
+        if p.file == "DJI_0002.MP4" && p.checking {
             flip_byte(&partial, 1_000_000);
         }
     });
@@ -1435,7 +1438,9 @@ fn the_wipe_gate_catches_a_local_copy_that_changed_after_import() {
         vec![dcim.join("DJI_0002.MP4").display().to_string()],
         "only the clip whose local copy still matches the card is planned"
     );
-    assert_eq!(plan.not_verified, 1);
+    let changed = vec![dcim.join("DJI_0001.MP4").display().to_string()];
+    assert_eq!(plan.mismatched, changed, "the clip left behind is named");
+    assert_eq!(plan.recopy, changed, "its card file can mend it");
 }
 
 #[test]
@@ -1480,7 +1485,15 @@ fn the_wipe_gate_refuses_a_legacy_row_until_card_and_copy_are_compared() {
     // Planning compares each legacy clip's card file with its local copy whole.
     let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
     assert_eq!(plan.files, vec![one.display().to_string()]);
-    assert_eq!(plan.not_verified, 1, "DJI_0002's copy is not the card's");
+    assert_eq!(
+        plan.mismatched,
+        vec![two.display().to_string()],
+        "DJI_0002's copy is not the card's"
+    );
+    assert!(
+        plan.recopy.is_empty(),
+        "with no hash recorded, nothing says whether the card or the copy is right"
+    );
 
     // The match is recorded, so the gate now passes DJI_0001 and only it.
     let ledger = fs::read_to_string(c.ledger_path()).unwrap();
@@ -1497,6 +1510,97 @@ fn the_wipe_gate_refuses_a_legacy_row_until_card_and_copy_are_compared() {
     let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
     assert_eq!(res.deleted, 1);
     assert!(!one.exists() && two.exists());
+}
+
+/// A card holding `DJI_0001.MP4`, larger than the content id's samples, imported
+/// into "bali" and then changed in the middle of its local copy.
+fn imported_then_changed_locally() -> (tempfile::TempDir, Config, PathBuf, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("DJI_0001.MP4");
+    touch(&card, 0xA1, PAST_THE_ID_SAMPLES, 1_700_000_000);
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |_| {}).unwrap();
+    let local = lib.join("bali/jaeho/dji/DJI_0001.MP4");
+    flip_byte(&local, PAST_THE_ID_SAMPLES as u64 / 2);
+    (d, c, card, local)
+}
+
+#[test]
+fn a_reclaim_that_can_clear_nothing_still_says_which_clips_stay_and_why() {
+    let (_d, c, card, local) = imported_then_changed_locally();
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {})
+        .expect("a plan that names the clip, not an error telling you to import it");
+    assert!(plan.files.is_empty());
+    assert_eq!(plan.mismatched, vec![card.display().to_string()]);
+
+    fs::remove_file(&local).unwrap();
+    let plan = reel_core::plan_reclaim(&c, None, false, |_| {}).expect("plan ok");
+    assert!(plan.files.is_empty() && plan.mismatched.is_empty());
+    assert_eq!(plan.missing_locally, 1);
+}
+
+#[test]
+fn recopy_from_card_mends_a_local_copy_that_changed_after_import() {
+    let (_d, c, card, local) = imported_then_changed_locally();
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+
+    let mut checked = false;
+    let res = reel_core::recopy_from_card(&c, &plan.recopy, |p| checked |= p.checking)
+        .expect("recopy ok");
+    assert_eq!((res.copied, res.left.len()), (1, 0));
+    assert!(checked, "the copy is checked as an import's is");
+    assert!(fs::read(&local).unwrap() == fs::read(&card).unwrap());
+
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files, vec![card.display().to_string()]);
+}
+
+#[test]
+fn recopy_leaves_the_local_copy_when_the_card_changed_too() {
+    let (_d, c, card, local) = imported_then_changed_locally();
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    // The card file no longer holds what the import recorded either: neither
+    // copy is known to be the clip, so neither is replaced.
+    flip_byte(&card, PAST_THE_ID_SAMPLES as u64 / 2 + 1);
+    let before = fs::read(&local).unwrap();
+
+    let res = reel_core::recopy_from_card(&c, &plan.recopy, |_| {}).expect("recopy ok");
+    assert_eq!(res.copied, 0);
+    assert_eq!(res.left.len(), 1, "{:?}", res.left);
+    assert!(fs::read(&local).unwrap() == before);
+    assert!(!local.with_extension("partial").exists());
+}
+
+#[test]
+fn recopy_refuses_a_clip_that_shares_its_local_name_with_another() {
+    // Two clips named alike in two camera folders land at one local path, the
+    // second over the first. Copying the first again would overwrite the second.
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let (a, b) = (
+        dcim.join("100MEDIA/DJI_0001.MP4"),
+        dcim.join("101MEDIA/DJI_0001.MP4"),
+    );
+    touch(&a, 0xA1, 2_000_000, 1_700_000_000);
+    touch(&b, 0xB2, 2_000_000, 1_700_000_300);
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |_| {}).unwrap();
+    let local = lib.join("bali/jaeho/dji/DJI_0001.MP4");
+    let held = fs::read(&local).unwrap();
+
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.mismatched.len(), 1);
+    assert!(plan.recopy.is_empty());
+    let res = reel_core::recopy_from_card(&c, &plan.mismatched, |_| {}).expect("recopy ok");
+    assert_eq!((res.copied, res.left.len()), (0, 1));
+    assert!(fs::read(&local).unwrap() == held);
 }
 
 // ---- review: playlist, marks, clip server ----

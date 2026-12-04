@@ -87,27 +87,27 @@ struct Job {
 }
 
 /// Copy `src` → `dest` through a temp sibling (so an interrupted copy never looks
-/// complete), preserving mtime, ticking `on` every chunk. Returns the BLAKE3 of
-/// the bytes read off the card, once the copy on disk is proven to hash the same
-/// and its name is durable everywhere up to `lib`.
-#[allow(clippy::too_many_arguments)]
-fn copy_clip(
-    job: &Job,
+/// complete), preserving mtime. `tick` gets the bytes copied so far after every
+/// chunk, with `false`, and once more with `true` when the last chunk is written,
+/// while the copy is synced and read back. Returns the BLAKE3 of the bytes read
+/// off the card, once the copy on disk is proven to hash the same and its name is
+/// durable everywhere up to `lib`. With `expect`, the bytes read off the card must
+/// hash to it too, or `dest` is left as it was.
+pub(crate) fn copy_clip(
+    src: &Path,
+    dest: &Path,
     lib: &Path,
-    file_index: usize,
-    file_count: usize,
-    base_done: u64,
-    grand_total: u64,
-    on: &mut impl FnMut(ImportProgress),
+    expect: Option<&blake3::Hash>,
+    mut tick: impl FnMut(u64, bool),
 ) -> io::Result<blake3::Hash> {
-    let Some(dir) = job.dest.parent() else {
+    let Some(dir) = dest.parent() else {
         return Err(io::Error::other("a clip's destination has no folder"));
     };
     fs::create_dir_all(dir)?;
-    let tmp = job.dest.with_extension("partial");
+    let tmp = dest.with_extension("partial");
     let mut hasher = blake3::Hasher::new();
     {
-        let mut r = File::open(&job.src)?;
+        let mut r = File::open(src)?;
         let mut w = File::create(&tmp)?;
         let mut buf = vec![0u8; COPY_CHUNK];
         let mut done = 0u64;
@@ -119,32 +119,28 @@ fn copy_clip(
             hasher.update(&buf[..n]);
             w.write_all(&buf[..n])?;
             done += n as u64;
-            on(ImportProgress {
-                file: job.base.clone(),
-                file_index,
-                file_count,
-                bytes_done: done,
-                bytes_total: job.bytes,
-                copied_bytes: base_done + done,
-                total_bytes: grand_total,
-            });
+            tick(done, false);
         }
+        tick(done, true);
         // Capture time rides on mtime; keep it so the imported clip still clusters
         // and sorts like it did on the card.
-        if let Ok(mt) = fs::metadata(&job.src).and_then(|m| m.modified()) {
+        if let Ok(mt) = fs::metadata(src).and_then(|m| m.modified()) {
             let _ = w.set_modified(mt);
         }
         durable::sync_file(&w, &tmp)?;
     }
     let copied = hasher.finalize();
-    if durable::hash_from_disk(&tmp)? != copied {
+    let refuse = |why: &str| -> io::Result<blake3::Hash> {
         let _ = fs::remove_file(&tmp);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the copy on disk doesn't match the card",
-        ));
+        Err(io::Error::new(io::ErrorKind::InvalidData, why.to_string()))
+    };
+    if expect.is_some_and(|want| *want != copied) {
+        return refuse("the card file no longer holds the bytes it had when it was imported");
     }
-    fs::rename(&tmp, &job.dest)?;
+    if durable::hash_from_disk(&tmp)? != copied {
+        return refuse("the copy on disk doesn't match the card");
+    }
+    fs::rename(&tmp, dest)?;
     durable::sync_dirs_up_to(dir, lib)?;
     Ok(copied)
 }
@@ -274,15 +270,18 @@ pub fn import_window(
     let mut copied_bytes = 0u64;
 
     for (i, job) in jobs.iter().enumerate() {
-        let proof = copy_clip(
-            job,
-            &cfg.lib,
-            i + 1,
-            file_count,
-            copied_bytes,
-            grand_total,
-            &mut on,
-        )
+        let proof = copy_clip(&job.src, &job.dest, &cfg.lib, None, |done, checking| {
+            on(ImportProgress {
+                file: job.base.clone(),
+                file_index: i + 1,
+                file_count,
+                bytes_done: done,
+                bytes_total: job.bytes,
+                copied_bytes: copied_bytes + done,
+                total_bytes: grand_total,
+                checking,
+            })
+        })
         .map_err(|e| format!("copy failed for {}: {e}", job.base))?;
         record(&[ledger_row(
             &job.fileid,

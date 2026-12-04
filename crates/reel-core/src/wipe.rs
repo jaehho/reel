@@ -13,14 +13,19 @@
 //! BLAKE3 its ledger row recorded when import read the card. A row from before
 //! imports hashed has nothing to compare against, so planning compares that card
 //! file with its local copy whole and records the hash when they match; until
-//! then, commit refuses it.
+//! then, commit refuses it. A clip whose local copy is there but differs is named
+//! in the plan, and `recopy_from_card` copies it again when its card file still
+//! holds the bytes recorded at import.
 
 use crate::cards::{card_panoramas, card_roots, RawPano};
 use crate::config::Config;
 use crate::durable::hash_file;
+use crate::import::copy_clip;
 use crate::ledger::{Ledger, LedgerRow};
 use crate::media::{fileid_of, is_photo, masters_under};
-use crate::model::{ReclaimPlan, ReclaimResult, WipePhase, WipeProgress};
+use crate::model::{
+    ImportProgress, ReclaimPlan, ReclaimResult, RecopyResult, WipePhase, WipeProgress,
+};
 use crate::rclone;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -32,6 +37,29 @@ fn base_of(p: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string()
+}
+
+/// Where the ledger says `row`'s local copy lives.
+fn local_copy(cfg: &Config, row: &LedgerRow) -> PathBuf {
+    cfg.lib
+        .join(&row.trip)
+        .join(&row.person)
+        .join(&row.camera)
+        .join(&row.base)
+}
+
+/// Can `recopy_from_card` mend `row`'s local copy? Only with a hash recorded at
+/// import, which the card file has to match before anything is replaced; a row
+/// without one leaves no way to tell whether the card or the copy went bad. And
+/// only when no other row puts its clip at the same local path, where a copy for
+/// one would overwrite the other's.
+fn recopyable(ledger: &Ledger, row: &LedgerRow) -> bool {
+    row.proof().is_some()
+        && !ledger.rows.iter().any(|r| {
+            r.id != row.id
+                && (&r.trip, &r.person, &r.camera, &r.base)
+                    == (&row.trip, &row.person, &row.camera, &row.base)
+        })
 }
 
 /// Confirm `<lib>/<trip>/<rels…>` all hash-match in `<remote>/<trip>`, streaming
@@ -94,19 +122,19 @@ enum Proof {
     /// The row has no hash, and the card file and the local copy hash the same.
     Matched(blake3::Hash),
     /// Nothing shown: the hashes differ, or a file can't be read.
-    Missing,
+    Differs,
 }
 
 fn prove(row: &LedgerRow, card: &Path, local: &Path) -> Proof {
     let Ok(here) = hash_file(local) else {
-        return Proof::Missing;
+        return Proof::Differs;
     };
     match row.proof() {
         Some(recorded) if recorded == here => Proof::Recorded,
-        Some(_) => Proof::Missing,
+        Some(_) => Proof::Differs,
         None => match hash_file(card) {
             Ok(there) if there == here => Proof::Matched(here),
-            _ => Proof::Missing,
+            _ => Proof::Differs,
         },
     }
 }
@@ -141,7 +169,9 @@ pub fn plan_reclaim(
     let mut matched: Vec<(String, blake3::Hash)> = Vec::new();
     let mut cloud_rels: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut not_imported = 0usize;
-    let mut not_verified = 0usize;
+    let mut missing_locally = 0usize;
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut recopy: Vec<String> = Vec::new();
 
     // Match each card capture to its local copy via the ledger. Only files we can
     // place AND whose local copy is proven to hold their bytes are eligible; the
@@ -164,20 +194,20 @@ pub fn plan_reclaim(
             not_imported += 1;
             continue;
         };
-        let localf = cfg
-            .lib
-            .join(&row.trip)
-            .join(&row.person)
-            .join(&row.camera)
-            .join(&row.base);
-        if fs::metadata(&localf).map(|m| m.len()).ok() != Some(size) {
-            not_verified += 1;
+        let localf = local_copy(cfg, row);
+        let Ok(local_size) = fs::metadata(&localf).map(|m| m.len()) else {
+            missing_locally += 1;
             continue;
-        }
-        match prove(row, path, &localf) {
+        };
+        let proof = if local_size == size {
+            prove(row, path, &localf)
+        } else {
+            Proof::Differs
+        };
+        match proof {
             Proof::Recorded => {}
             Proof::Matched(h) => matched.push((fid.clone(), h)),
-            Proof::Missing => {
+            Proof::Differs => {
                 crate::log::event(
                     crate::log::Level::Warn,
                     "engine",
@@ -185,9 +215,13 @@ pub fn plan_reclaim(
                     Some(serde_json::json!({
                         "card": path.display().to_string(),
                         "local": localf.display().to_string(),
+                        "recorded": row.proof().is_some(),
                     })),
                 );
-                not_verified += 1;
+                mismatched.push(path.display().to_string());
+                if recopyable(&ledger, row) {
+                    recopy.push(path.display().to_string());
+                }
                 continue;
             }
         }
@@ -207,7 +241,10 @@ pub fn plan_reclaim(
         .map_err(|e| format!("couldn't record the verified copies: {e}"))?;
     }
 
-    if ok.is_empty() {
+    // With nothing imported there is nothing to say but that. A plan with nothing
+    // to delete but imported clips left behind still goes back, so the owner sees
+    // which clips stay and why.
+    if ok.is_empty() && missing_locally == 0 && mismatched.is_empty() {
         return Err(
             "nothing here is verified-imported yet — import and share these clips first".into(),
         );
@@ -259,8 +296,83 @@ pub fn plan_reclaim(
         files,
         trips: cloud_rels.keys().cloned().collect(),
         not_imported,
-        not_verified,
+        missing_locally,
+        mismatched,
+        recopy,
         offline,
+    })
+}
+
+/// Copy each of `files`, card paths a plan listed in `recopy`, over its local
+/// copy again, through the same copy, sync and read-back as an import. The bytes
+/// read off the card have to hash to what the import recorded, or that local copy
+/// stays as it is. Streams import-shaped progress through `on`.
+pub fn recopy_from_card(
+    cfg: &Config,
+    files: &[String],
+    mut on: impl FnMut(ImportProgress),
+) -> Result<RecopyResult, String> {
+    let roots = card_roots(cfg);
+    if roots.is_empty() {
+        return Err("no card inserted".into());
+    }
+    let ledger = Ledger::load(&cfg.ledger_path());
+    let mut left: Vec<String> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, blake3::Hash, u64)> = Vec::new();
+    for f in files {
+        let card = PathBuf::from(f);
+        let row = fileid_of(&card).ok().and_then(|id| ledger.row_of(&id));
+        let proof = row.and_then(|r| r.proof());
+        match (row, proof) {
+            (Some(row), Some(proof))
+                if roots.iter().any(|r| under(&card, r)) && recopyable(&ledger, row) =>
+            {
+                let bytes = fs::metadata(&card).map(|m| m.len()).unwrap_or(0);
+                jobs.push((card, local_copy(cfg, row), proof, bytes));
+            }
+            _ => left.push(format!(
+                "{}: not a clip reel can copy again",
+                base_of(&card)
+            )),
+        }
+    }
+
+    let total: u64 = jobs.iter().map(|j| j.3).sum();
+    let count = jobs.len();
+    let mut copied = 0usize;
+    let mut bytes = 0u64;
+    for (i, (card, local, proof, size)) in jobs.iter().enumerate() {
+        let file = base_of(card);
+        let res = copy_clip(card, local, &cfg.lib, Some(proof), |done, checking| {
+            on(ImportProgress {
+                file: file.clone(),
+                file_index: i + 1,
+                file_count: count,
+                bytes_done: done,
+                bytes_total: *size,
+                copied_bytes: bytes + done,
+                total_bytes: total,
+                checking,
+            })
+        });
+        match res {
+            Ok(_) => {
+                copied += 1;
+                bytes += size;
+            }
+            Err(e) => left.push(format!("{file}: {e}")),
+        }
+    }
+    crate::log::event(
+        crate::log::Level::Info,
+        "engine",
+        "recopy from card",
+        Some(serde_json::json!({ "copied": copied, "bytes": bytes, "left": left })),
+    );
+    Ok(RecopyResult {
+        copied,
+        bytes,
+        left,
     })
 }
 
@@ -355,13 +467,8 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
         if row.proof().is_none() {
             return false;
         }
-        let localf = cfg
-            .lib
-            .join(&row.trip)
-            .join(&row.person)
-            .join(&row.camera)
-            .join(&row.base);
-        fs::metadata(&localf).map(|m| m.len()).ok() == fs::metadata(p).map(|m| m.len()).ok()
+        fs::metadata(local_copy(cfg, row)).map(|m| m.len()).ok()
+            == fs::metadata(p).map(|m| m.len()).ok()
     };
     // Panorama source frames are raw stock the ledger never holds — they ride their
     // stitched photo's fate, so re-derive which sequences are still safe from the

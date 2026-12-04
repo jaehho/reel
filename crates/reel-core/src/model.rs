@@ -466,6 +466,9 @@ pub struct ImportProgress {
     /// Bytes copied across the whole batch, and the batch total.
     pub copied_bytes: u64,
     pub total_bytes: u64,
+    /// The clip's bytes are all written, and its copy is being synced to the disk
+    /// and read back to the card's hash.
+    pub checking: bool,
 }
 
 /// Summary handed back when an import finishes.
@@ -702,11 +705,27 @@ pub struct ReclaimPlan {
     pub trips: Vec<String>,
     /// Card masters with no import record — left on the card.
     pub not_imported: usize,
-    /// Imported, but the local copy is missing, a different size, or not proven to
-    /// hold the card file's bytes — left alone.
-    pub not_verified: usize,
+    /// Imported, but there is no local copy where the ledger puts it — left on
+    /// the card.
+    pub missing_locally: usize,
+    /// Card paths of imported masters whose local copy is there but not proven to
+    /// hold their bytes (a different size, or a different hash) — left on the card.
+    pub mismatched: Vec<String>,
+    /// The part of `mismatched` that `recopy_from_card` can copy again.
+    pub recopy: Vec<String>,
     /// The cloud check was skipped (offline reclaim).
     pub offline: bool,
+}
+
+/// Outcome of copying clips from the card over local copies that had changed.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RecopyResult {
+    /// Local copies that hold the card's bytes again, and their size.
+    pub copied: usize,
+    pub bytes: u64,
+    /// One line per clip left as it was: its name and why.
+    pub left: Vec<String>,
 }
 
 /// Outcome of committing a reclaim: what actually left the card.

@@ -53,8 +53,8 @@ pub use model::{
     CutProgress, CutResult, DeletePreview, DeleteResult, DupCopy, DupGroup, DupLoc, DupProgress,
     DupReport, DupResolution, DupResolveResult, ImportProgress, ImportResult, Mark, MoveResult,
     Playlist, PullProgress, PullResult, PushPhase, PushProgress, PushResult, ReclaimPlan,
-    ReclaimResult, RestoreResult, ReviewClip, Session, Share, Sharee, StillResult, SyncActions,
-    SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress, SyncResult,
+    ReclaimResult, RecopyResult, RestoreResult, ReviewClip, Session, Share, Sharee, StillResult,
+    SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress, SyncResult,
     TimelineResult, Trip, TripShare, TripState, TripSync, WipePhase, WipeProgress,
 };
 pub use organize::{merge_trips, move_clips, rename_trip};
@@ -72,4 +72,4 @@ pub use still::grab_still;
 pub use sync::{plan_all, reconcile, reconcile_all, sync_status, trips_in_cloud};
 pub use timeline::build_timeline;
 pub use trips::list_trips;
-pub use wipe::{commit_reclaim, plan_reclaim};
+pub use wipe::{commit_reclaim, plan_reclaim, recopy_from_card};
