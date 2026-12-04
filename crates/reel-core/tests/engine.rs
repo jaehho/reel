@@ -1281,6 +1281,8 @@ fn commit_reclaim_only_deletes_card_files() {
     let off_card = lib.join("precious.mp4");
     touch(&off_card, 1, 1000, 1_700_000_000);
 
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files, vec![on_card.display().to_string()]);
     let res = reel_core::commit_reclaim(
         &c,
         &[
@@ -1510,6 +1512,61 @@ fn the_wipe_gate_refuses_a_legacy_row_until_card_and_copy_are_compared() {
     let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
     assert_eq!(res.deleted, 1);
     assert!(!one.exists() && two.exists());
+}
+
+#[test]
+fn commit_reclaim_refuses_a_local_copy_that_changed_after_the_plan() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("DJI_0001.MP4");
+    touch(&card, 0xA1, PAST_THE_ID_SAMPLES, 1_700_000_000);
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |_| {}).unwrap();
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files.len(), 1);
+
+    // The copy changes while the confirm dialog is open.
+    flip_byte(
+        &lib.join("bali/jaeho/dji/DJI_0001.MP4"),
+        PAST_THE_ID_SAMPLES as u64 / 2,
+    );
+    let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
+    assert_eq!(res.deleted, 0, "the plan's proof no longer holds");
+    assert!(card.exists());
+}
+
+#[test]
+fn commit_reclaim_refuses_a_swapped_card_whose_clip_has_a_proof_of_its_own() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("DJI_0001.MP4");
+    let c = cfg(&lib, &state, Some(dcim));
+
+    // Card 2's clip was imported into fiji earlier, and its local copy has since
+    // changed. Card 1 then holds a clip at the same mount path and name.
+    touch(&card, 0xB2, PAST_THE_ID_SAMPLES, 1_700_100_000);
+    reel_core::import_window(&c, "fiji", 1_700_100_000, 1_700_100_000, |_| {}).unwrap();
+    let card2 = fs::read(&card).unwrap();
+    flip_byte(
+        &lib.join("fiji/jaeho/dji/DJI_0001.MP4"),
+        PAST_THE_ID_SAMPLES as u64 / 2,
+    );
+    touch(&card, 0xA1, PAST_THE_ID_SAMPLES, 1_700_000_000);
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |_| {}).unwrap();
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files, vec![card.display().to_string()]);
+
+    // Card 2 goes back in while the dialog is open.
+    fs::write(&card, &card2).unwrap();
+    let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
+    assert_eq!(res.deleted, 0, "card 2's clip is not the one planned");
+    assert!(card.exists());
 }
 
 /// A card holding `DJI_0001.MP4`, larger than the content id's samples, imported

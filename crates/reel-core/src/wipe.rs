@@ -27,9 +27,10 @@ use crate::model::{
     ImportProgress, ReclaimPlan, ReclaimResult, RecopyResult, WipePhase, WipeProgress,
 };
 use crate::rclone;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 fn base_of(p: &Path) -> String {
@@ -46,6 +47,28 @@ fn local_copy(cfg: &Config, row: &LedgerRow) -> PathBuf {
         .join(&row.person)
         .join(&row.camera)
         .join(&row.base)
+}
+
+/// Where the last plan wrote what it proved for each file it cleared, one line
+/// each: the card path, then for a master its content id and its local copy's
+/// [`stamp`] (both empty for a panorama frame, which rides its photo's fate).
+/// Commit deletes only what this vouches for, so a card swapped at the confirm
+/// dialog, or a local copy that changed while it was open, deletes nothing.
+fn plan_memo(cfg: &Config) -> PathBuf {
+    cfg.state_dir.join("reclaim-plan.tsv")
+}
+
+/// What changes when a file's bytes do: a write moves its size or ctime, which no
+/// caller can set back, and a replacement moves its inode.
+fn stamp(p: &Path) -> Option<String> {
+    let m = fs::metadata(p).ok()?;
+    Some(format!(
+        "{}:{}:{}.{:09}",
+        m.ino(),
+        m.len(),
+        m.ctime(),
+        m.ctime_nsec()
+    ))
 }
 
 /// Can `recopy_from_card` mend `row`'s local copy? Only with a hash recorded at
@@ -153,6 +176,7 @@ pub fn plan_reclaim(
     if roots.is_empty() {
         return Err("no card inserted".into());
     }
+    let _ = fs::remove_file(plan_memo(cfg));
     // Captures eligible for reclaim — videos and photos both. `masters_under`
     // skips the PANORAMA/ source frames; those are swept below, riding the fate of
     // their stitched photo (which we did import) rather than matched on their own.
@@ -166,6 +190,7 @@ pub fn plan_reclaim(
 
     let ledger = Ledger::load(&cfg.ledger_path());
     let mut ok: Vec<(PathBuf, u64)> = Vec::new();
+    let mut memo = String::new();
     let mut matched: Vec<(String, blake3::Hash)> = Vec::new();
     let mut cloud_rels: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut not_imported = 0usize;
@@ -225,6 +250,11 @@ pub fn plan_reclaim(
                 continue;
             }
         }
+        let Some(local_stamp) = stamp(&localf) else {
+            missing_locally += 1;
+            continue;
+        };
+        memo.push_str(&format!("{}\t{fid}\t{local_stamp}\n", path.display()));
         ok.push((path.clone(), size));
         cloud_rels
             .entry(row.trip.clone())
@@ -285,12 +315,15 @@ pub fn plan_reclaim(
             if pano_cleared(&raw, &card_photos, &safe_photos) {
                 for photo in raw.photos {
                     bytes += fs::metadata(&photo).map(|m| m.len()).unwrap_or(0);
+                    memo.push_str(&format!("{}\t\t\n", photo.display()));
                     files.push(photo.display().to_string());
                 }
             }
         }
     }
 
+    crate::store::write_atomic(&plan_memo(cfg), &memo)
+        .map_err(|e| format!("couldn't record the plan: {e}"))?;
     Ok(ReclaimPlan {
         bytes,
         files,
@@ -457,19 +490,33 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
     // never-imported footage off the new one. `clear_discarded` already re-derives
     // the content id before each delete; this is the same rule, against the ledger.
     // A row without a hash has never had its copy compared with the card, and the
-    // content check itself is planning's, so commit refuses such a row outright.
+    // content check itself is planning's, so commit refuses such a row outright,
+    // and any file the last plan's memo does not vouch for as it is now.
     let ledger = Ledger::load(&cfg.ledger_path());
+    let memo_text = fs::read_to_string(plan_memo(cfg)).unwrap_or_default();
+    let memo: HashMap<&str, (&str, &str)> = memo_text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            Some((f.next()?, (f.next()?, f.next()?)))
+        })
+        .collect();
     let verified = |p: &Path| -> bool {
         let Ok(fid) = fileid_of(p) else { return false };
+        let Some(&(planned_fid, planned_stamp)) = p.to_str().and_then(|s| memo.get(s)) else {
+            return false;
+        };
         let Some(row) = ledger.row_of(&fid) else {
             return false;
         };
-        if row.proof().is_none() {
+        if fid != planned_fid || row.proof().is_none() {
             return false;
         }
-        fs::metadata(local_copy(cfg, row)).map(|m| m.len()).ok()
-            == fs::metadata(p).map(|m| m.len()).ok()
+        let localf = local_copy(cfg, row);
+        stamp(&localf).as_deref() == Some(planned_stamp)
+            && fs::metadata(&localf).map(|m| m.len()).ok() == fs::metadata(p).map(|m| m.len()).ok()
     };
+    let planned = |p: &Path| p.to_str().is_some_and(|s| memo.contains_key(s));
     // Panorama source frames are raw stock the ledger never holds — they ride their
     // stitched photo's fate, so re-derive which sequences are still safe from the
     // photos that just passed above, exactly as `plan_reclaim` does.
@@ -486,7 +533,7 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
             continue; // never delete anything that isn't on the card
         }
         let safe = if is_pano_frame(p) {
-            seq_of_pano_frame(p).is_some_and(|s| safe_seqs.contains(&s))
+            planned(p) && seq_of_pano_frame(p).is_some_and(|s| safe_seqs.contains(&s))
         } else {
             verified(p)
         };
@@ -502,6 +549,8 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
             }
         }
     }
+    // A plan is good for one commit.
+    let _ = fs::remove_file(plan_memo(cfg));
     // Tidy up directories we just emptied — a panorama's `<seq>/` source folder,
     // and its `PANORAMA/` parent once that folder held the last one. `remove_dir`
     // only removes an empty directory, so this never touches a folder with files
