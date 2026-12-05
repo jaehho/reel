@@ -1886,6 +1886,38 @@ fn a_reimport_of_the_same_bytes_finds_its_copy_under_either_name() {
 }
 
 #[test]
+fn copy_again_mends_a_numbered_copy_and_leaves_the_other_clip_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, PAST_THE_ID_SAMPLES, FIRST);
+    let first = fs::read(&card).unwrap();
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    touch(&card, 0xB2, PAST_THE_ID_SAMPLES, AFTER_REFORMAT);
+    let second = fs::read(&card).unwrap();
+    reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    let gopro = lib.join("bali/jaeho/gopro");
+    flip_byte(
+        &gopro.join("GX010001-2.MP4"),
+        PAST_THE_ID_SAMPLES as u64 / 2,
+    );
+
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.recopy, vec![card.display().to_string()]);
+    let res = reel_core::recopy_from_card(&c, &plan.recopy, |_| {}).expect("recopy ok");
+    assert_eq!(res.copied, 1);
+    assert!(fs::read(gopro.join("GX010001-2.MP4")).unwrap() == second);
+    assert!(
+        fs::read(gopro.join("GX010001.MP4")).unwrap() == first,
+        "the clip that had the name first is untouched"
+    );
+}
+
+#[test]
 fn a_name_only_the_cloud_records_hold_is_not_reused() {
     // A clip shared and then archived before reel kept a ledger: no local file and
     // no ledger row, only the cloud baseline or the cached cloud listing knows it.
