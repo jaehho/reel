@@ -19,10 +19,16 @@ use crate::idcache::IdCache;
 use crate::ledger::{Ledger, LedgerRow, Tombstones};
 use crate::media::{fileid_of, is_photo, kind_of, masters_under};
 use crate::model::{ImportProgress, ImportResult};
+use crate::organize::row_rel;
+use crate::store::{load_cloud_cache, FileSet, PARTIAL_TAG};
+use crate::sync::rel_of;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
 
 /// Read/write granularity, and how often progress ticks.
 const COPY_CHUNK: usize = 4 * 1024 * 1024;
@@ -86,29 +92,122 @@ struct Job {
     at: i64,
 }
 
-/// Copy `src` → `dest` through a temp sibling (so an interrupted copy never looks
-/// complete), preserving mtime. `tick` gets the bytes copied so far after every
-/// chunk, with `false`, and once more with `true` when the last chunk is written,
-/// while the copy is synced and read back. Returns the BLAKE3 of the bytes read
-/// off the card, once the copy on disk is proven to hash the same and its name is
-/// durable everywhere up to `lib`. With `expect`, the bytes read off the card must
-/// hash to it too, or `dest` is left as it was.
+/// How far [`Publish::Beside`] counts before it gives up on a free name.
+const MAX_SAME_NAME: u32 = 9_999;
+
+/// How a proven copy takes its name in the library.
+pub(crate) enum Publish<'a> {
+    /// Over whatever holds the name: Copy again, replacing a library copy that no
+    /// longer hashes to what its import recorded.
+    Over,
+    /// Never over another file. The copy takes the first of `dest`,
+    /// `<stem>-2.<ext>`, `<stem>-3.<ext>`, … that no file holds and that the
+    /// predicate does not reserve, as photo importers name duplicates.
+    Beside(&'a dyn Fn(&Path) -> bool),
+}
+
+/// `dest` for `n` 1, else `<stem>-<n>.<ext>` beside it.
+fn numbered(dest: &Path, n: u32) -> PathBuf {
+    if n == 1 {
+        return dest.to_path_buf();
+    }
+    let mut name = dest.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!("-{n}"));
+    if let Some(ext) = dest.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    dest.with_file_name(name)
+}
+
+/// Is `p` one of the names [`numbered`] gives `dest`?
+fn is_numbered(p: &Path, dest: &Path) -> bool {
+    let number = || -> Option<u32> {
+        let name = p.file_name()?.to_str()?;
+        let rest = name
+            .strip_prefix(dest.file_stem()?.to_str()?)?
+            .strip_prefix('-')?;
+        let digits = match dest.extension() {
+            Some(ext) => rest.strip_suffix(ext.to_str()?)?.strip_suffix('.')?,
+            None => rest,
+        };
+        digits.parse().ok()
+    };
+    number().is_some_and(|n| n > 1 && numbered(dest, n) == p)
+}
+
+/// The files in `dest`'s folder under `dest`'s name or a numbered one.
+fn named_alike(dest: &Path) -> Vec<PathBuf> {
+    let Some(entries) = dest.parent().and_then(|d| fs::read_dir(d).ok()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p == dest || is_numbered(p, dest))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Give the proven copy in `tmp` the first free name from `dest` on. A name is
+/// taken with a rename that refuses to replace a file (tempfile's
+/// `persist_noclobber`: renameat2 with RENAME_NOREPLACE, or a hard link and an
+/// unlink where the filesystem lacks that), so a name another writer took after
+/// it was checked fails here with `AlreadyExists`, and the copy tries the next.
+fn publish_beside(
+    mut tmp: NamedTempFile,
+    dest: &Path,
+    reserved: &dyn Fn(&Path) -> bool,
+) -> io::Result<PathBuf> {
+    for n in 1..=MAX_SAME_NAME {
+        let at = numbered(dest, n);
+        if reserved(&at) {
+            continue;
+        }
+        match tmp.persist_noclobber(&at) {
+            Ok(_) => return Ok(at),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => tmp = e.file,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} and its numbered names up to -{MAX_SAME_NAME} are all taken",
+        dest.display()
+    )))
+}
+
+/// Copy `src` beside `dest` into a temp file of its own, so an interrupted copy
+/// never looks complete and two writers never share one, preserving mtime. `tick`
+/// gets the bytes copied so far after every chunk, with `false`, and once more
+/// with `true` when the last chunk is written, while the copy is synced and read
+/// back. Once the copy on disk is proven to hash the same as the bytes read off
+/// the card, it takes a name as `publish` says, made durable everywhere up to
+/// `lib`. Returns that path and the hash. With `expect`, the bytes read off the
+/// card must hash to it too, or nothing is published.
 pub(crate) fn copy_clip(
     src: &Path,
     dest: &Path,
     lib: &Path,
     expect: Option<&blake3::Hash>,
+    publish: Publish,
     mut tick: impl FnMut(u64, bool),
-) -> io::Result<blake3::Hash> {
-    let Some(dir) = dest.parent() else {
+) -> io::Result<(PathBuf, blake3::Hash)> {
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
         return Err(io::Error::other("a clip's destination has no folder"));
     };
     fs::create_dir_all(dir)?;
-    let tmp = dest.with_extension("partial");
+    let mut prefix = name.to_os_string();
+    prefix.push(PARTIAL_TAG);
+    // tempfile makes its files 0o600; a clip keeps the mode `File::create` gave
+    // it, 0o666 less the umask, so the library reads as it always has.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)?;
     let mut hasher = blake3::Hasher::new();
     {
         let mut r = File::open(src)?;
-        let mut w = File::create(&tmp)?;
+        let w = tmp.as_file_mut();
         let mut buf = vec![0u8; COPY_CHUNK];
         let mut done = 0u64;
         loop {
@@ -127,22 +226,28 @@ pub(crate) fn copy_clip(
         if let Ok(mt) = fs::metadata(src).and_then(|m| m.modified()) {
             let _ = w.set_modified(mt);
         }
-        durable::sync_file(&w, &tmp)?;
     }
+    durable::sync_file(tmp.as_file(), tmp.path())?;
     let copied = hasher.finalize();
-    let refuse = |why: &str| -> io::Result<blake3::Hash> {
-        let _ = fs::remove_file(&tmp);
+    // Every return before the copy is published drops `tmp`, which removes it.
+    let refuse = |why: &str| -> io::Result<(PathBuf, blake3::Hash)> {
         Err(io::Error::new(io::ErrorKind::InvalidData, why.to_string()))
     };
     if expect.is_some_and(|want| *want != copied) {
         return refuse("the card file no longer holds the bytes it had when it was imported");
     }
-    if durable::hash_from_disk(&tmp)? != copied {
+    if durable::hash_from_disk(tmp.path())? != copied {
         return refuse("the copy on disk doesn't match the card");
     }
-    fs::rename(&tmp, dest)?;
+    let at = match publish {
+        Publish::Over => {
+            tmp.persist(dest).map_err(|e| e.error)?;
+            dest.to_path_buf()
+        }
+        Publish::Beside(reserved) => publish_beside(tmp, dest, reserved)?,
+    };
     durable::sync_dirs_up_to(dir, lib)?;
-    Ok(copied)
+    Ok((at, copied))
 }
 
 /// Copy every master captured in `[w0, w1]` on the inserted card into `trip`,
@@ -186,9 +291,27 @@ pub fn import_window(
         .map_err(|e| format!("couldn't write ledger: {e}"))
     };
     let mut here_rows: Vec<LedgerRow> = Vec::new();
+    // Names in this trip that other clips hold where no file may be: a clip
+    // archived or freed locally keeps its ledger row and its cloud copy, and Share
+    // would push a new clip under that name over the only copy. A file on disk
+    // needs no entry here; the copy's publish refuses to replace it.
+    let mut held: HashSet<String> = ledger
+        .rows
+        .iter()
+        .filter(|r| r.trip == trip)
+        .map(|r| row_rel(&r.person, &r.camera, &r.base))
+        .collect();
+    held.extend(FileSet::load(&cfg.base_path(trip)).files.into_keys());
+    held.extend(
+        load_cloud_cache(&cfg.cloud_cache_path(trip))
+            .files
+            .files
+            .into_keys(),
+    );
 
     // Plan: which in-window masters are new here, already here, or another trip's.
     let mut jobs: Vec<Job> = Vec::new();
+    let mut in_this_import: HashSet<String> = HashSet::new();
     let mut skipped_here = 0usize;
     let mut skipped_other = 0usize;
 
@@ -216,6 +339,11 @@ pub fn import_window(
             }
             None => {}
         }
+        // The same clip twice on one card, in two of its folders, is copied once.
+        if !in_this_import.insert(fileid.clone()) {
+            skipped_here += 1;
+            continue;
+        }
         let kind = kind_of(&p);
         let base = p
             .file_name()
@@ -224,8 +352,9 @@ pub fn import_window(
             .to_string();
         let dest = dir.join(&cfg.user).join(kind.dir()).join(&base);
         let bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        // A byte-identical copy already sitting in the trip is a pre-ledger import:
-        // record it and move on, so the ledger self-heals without re-copying.
+        // A byte-identical copy already sitting in the trip, under the clip's name
+        // or a numbered one, is a pre-ledger import: record it and move on, so the
+        // ledger self-heals without re-copying.
         //
         // "Byte-identical" has to mean the content id, not the length. Same name +
         // same size is not the same clip: reformat a GoPro and it restarts at
@@ -235,13 +364,18 @@ pub fn import_window(
         // its cloud gate hash-checks the old local file, which really is up there.
         // `fileid_of` is already computed for the source, so this costs one read of
         // a file we were about to trust.
-        if dest.is_file()
-            && fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == bytes
-            && fileid_of(&dest).ok().as_deref() == Some(fileid.as_str())
+        let here = named_alike(&dest).into_iter().find(|f| {
+            fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() == bytes)
+                && fileid_of(f).ok().as_deref() == Some(fileid.as_str())
+        });
+        if let Some(name) = here
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
         {
             // Nothing was copied, so there is no proof to record: the wipe gate
             // compares the card file and this copy whole before trusting the row.
-            let row = ledger_row(&fileid, trip, &cfg.user, kind.dir(), &base, bytes, at, None);
+            let row = ledger_row(&fileid, trip, &cfg.user, kind.dir(), name, bytes, at, None);
             ledger.upsert(row.clone());
             here_rows.push(row);
             skipped_here += 1;
@@ -270,25 +404,45 @@ pub fn import_window(
     let mut copied_bytes = 0u64;
 
     for (i, job) in jobs.iter().enumerate() {
-        let proof = copy_clip(&job.src, &job.dest, &cfg.lib, None, |done, checking| {
-            on(ImportProgress {
-                file: job.base.clone(),
-                file_index: i + 1,
-                file_count,
-                bytes_done: done,
-                bytes_total: job.bytes,
-                copied_bytes: copied_bytes + done,
-                total_bytes: grand_total,
-                checking,
-            })
-        })
+        let reserved = |p: &Path| rel_of(p, &dir).is_some_and(|rel| held.contains(&rel));
+        let (at, proof) = copy_clip(
+            &job.src,
+            &job.dest,
+            &cfg.lib,
+            None,
+            Publish::Beside(&reserved),
+            |done, checking| {
+                on(ImportProgress {
+                    file: job.base.clone(),
+                    file_index: i + 1,
+                    file_count,
+                    bytes_done: done,
+                    bytes_total: job.bytes,
+                    copied_bytes: copied_bytes + done,
+                    total_bytes: grand_total,
+                    checking,
+                })
+            },
+        )
         .map_err(|e| format!("copy failed for {}: {e}", job.base))?;
+        let name = at.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if name != job.base {
+            crate::log::event(
+                crate::log::Level::Info,
+                "engine",
+                "import: a clip's name was taken, so its copy has the next free one",
+                Some(serde_json::json!({
+                    "card": job.src.display().to_string(),
+                    "local": at.display().to_string(),
+                })),
+            );
+        }
         record(&[ledger_row(
             &job.fileid,
             trip,
             &cfg.user,
             job.camera,
-            &job.base,
+            name,
             job.bytes,
             job.at,
             Some(&proof),

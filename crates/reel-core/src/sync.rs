@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 /// the baseline. The reader being stricter than every writer meant those clips were
 /// never in L, so `L✗ B✓ R✓` classified them cloud-only **forever**: present on
 /// disk, permanently reported as missing, and impossible to clear.
-fn rel_of(master: &Path, trip_dir: &Path) -> Option<String> {
+pub(crate) fn rel_of(master: &Path, trip_dir: &Path) -> Option<String> {
     let rel = master.strip_prefix(trip_dir).ok()?;
     if rel.components().count() < 2 {
         return None; // no owner folder → no provenance, not a in_cloud clip

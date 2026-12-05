@@ -103,7 +103,7 @@ fn owner_and_subdir(master: &Path, trip_dir: &Path) -> Option<(String, String)> 
 /// — matching nothing, so the files moved and the ledger silently didn't follow.
 /// A later `delete_trip` on the source would then tombstone that clip's content id
 /// and make it un-reimportable.
-fn row_rel(person: &str, camera: &str, base: &str) -> String {
+pub(crate) fn row_rel(person: &str, camera: &str, base: &str) -> String {
     if camera.is_empty() {
         format!("{person}/{base}")
     } else {
