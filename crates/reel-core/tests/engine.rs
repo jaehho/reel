@@ -2087,6 +2087,41 @@ fn an_import_removes_the_copy_a_killed_import_of_the_clip_left() {
 }
 
 #[test]
+fn share_leaves_out_a_copy_an_import_never_finished() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping push test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    fs::create_dir_all(&state).unwrap();
+    let trip = make_trip(&lib, "bali");
+    let gopro = trip.join("jaeho/gopro");
+    touch(&gopro.join("GX010001.MP4"), 1, 2_000_000, FIRST);
+    touch(
+        &gopro.join("GX010002.MP4.partial.AbC123"),
+        2,
+        1_000_000,
+        FIRST,
+    );
+    touch(&gopro.join("GX010003.partial"), 3, 1_000_000, FIRST);
+    let mut c = cfg(&lib, &state, None);
+    c.remote = cloud.display().to_string();
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    assert_eq!(
+        names_in(&cloud.join("bali/jaeho/gopro")),
+        vec!["GX010001.MP4"]
+    );
+    assert_eq!(
+        reel_core::trips::trip_meta(&trip, "share").as_deref(),
+        Some("shared")
+    );
+}
+
+#[test]
 fn share_never_pushes_a_second_clip_over_the_first_ones_cloud_copy() {
     if !have_rclone() {
         eprintln!("rclone not found; skipping same-name share test");

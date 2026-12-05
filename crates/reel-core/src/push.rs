@@ -18,8 +18,11 @@ use crate::trips::set_trip_meta;
 use std::ffi::OsString;
 use std::path::Path;
 
-/// Camera proxies/thumbs sit beside masters but never go to the cloud.
-const EXCLUDES: &[&str] = &["*.LRF", "*.LRV", "*.THM"];
+/// Camera proxies/thumbs sit beside masters but never go to the cloud, and
+/// neither does a copy an import has not finished: its temp file
+/// (`GX010001.MP4.partial.AbC123`, or `GX010001.partial` from before temp files
+/// had names of their own) until it takes its name.
+const EXCLUDES: &[&str] = &["*.LRF", "*.LRV", "*.THM", "*.partial", "*.partial.*"];
 
 fn valid_trip(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
