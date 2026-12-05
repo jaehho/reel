@@ -1886,6 +1886,29 @@ fn a_reimport_of_the_same_bytes_finds_its_copy_under_either_name() {
 }
 
 #[test]
+fn a_name_only_the_cloud_records_hold_is_not_reused() {
+    // A clip shared and then archived before reel kept a ledger: no local file and
+    // no ledger row, only the cloud baseline or the cached cloud listing knows it.
+    for record in ["synced", "cloud"] {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("Videos");
+        let state = d.path().join("state");
+        let dcim = d.path().join("card/DCIM");
+        fs::create_dir_all(state.join(record)).unwrap();
+        fs::write(
+            state.join(record).join("bali.tsv"),
+            "jaeho/gopro/GX010001.MP4\t3000000\n",
+        )
+        .unwrap();
+        touch(&dcim.join("GX010001.MP4"), 0xB2, 3_000_000, FIRST);
+        let c = cfg(&lib, &state, Some(dcim));
+
+        let res = reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).expect("import ok");
+        assert_eq!(res.renamed, vec!["GX010001-2.MP4"], "held by {record}");
+    }
+}
+
+#[test]
 fn an_imported_clip_has_the_mode_any_new_file_gets() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
