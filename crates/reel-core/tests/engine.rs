@@ -776,6 +776,7 @@ fn imports_a_window_into_a_trip() {
     assert_eq!(res.bytes, 5_000_000);
     assert_eq!(res.skipped_here, 0);
     assert_eq!(res.skipped_other, 0);
+    assert!(res.renamed.is_empty());
     assert!(ticks > 0, "progress streamed at least once");
 
     // Files land under <trip>/<user>/<camera>/, capture time preserved.
@@ -1778,6 +1779,7 @@ fn a_reformatted_card_imported_into_the_same_trip_keeps_both_clips() {
     let res = reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {})
         .expect("import ok");
     assert_eq!(res.copied, 1);
+    assert_eq!(res.renamed, vec!["GX010001-2.MP4"], "the summary names it");
 
     let gopro = lib.join("bali/jaeho/gopro");
     assert!(

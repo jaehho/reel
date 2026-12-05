@@ -1332,7 +1332,13 @@ function importSummary(r) {
   if (r.photos) bits.push(plural(r.photos, "photo"));
   if (bits.length) {
     const extra = r.skippedOther ? ` · ${r.skippedOther} left for other trips` : "";
-    return `Imported ${bits.join(" + ")} · ${fmtBytes(r.bytes)} into ${r.trip}${extra}`;
+    const named =
+      r.renamed.length === 1
+        ? ` · saved as ${r.renamed[0]}, its name was taken`
+        : r.renamed.length
+          ? ` · ${r.renamed.length} saved under numbered names, theirs were taken`
+          : "";
+    return `Imported ${bits.join(" + ")} · ${fmtBytes(r.bytes)} into ${r.trip}${extra}${named}`;
   }
   if (r.skippedHere) return `Already in ${r.trip} — nothing new to import.`;
   if (r.skippedOther) return "Those clips belong to other trips — nothing imported.";
@@ -1385,7 +1391,7 @@ async function runImport() {
   try {
     // One name, every session in the batch (#54): the copy runs session by
     // session into the same trip, and the result is summed for one summary.
-    const sum = { trip: name, copied: 0, bytes: 0, skippedHere: 0, skippedOther: 0, photos: 0 };
+    const sum = { trip: name, copied: 0, bytes: 0, skippedHere: 0, skippedOther: 0, photos: 0, renamed: [] };
     for (let i = 0; i < impSessions.length; i++) {
       const s = impSessions[i];
       if (impSessions.length > 1) impGo.textContent = `Importing ${i + 1} / ${impSessions.length}…`;
@@ -1400,6 +1406,7 @@ async function runImport() {
       sum.photos += res.photos;
       sum.skippedHere += res.skippedHere;
       sum.skippedOther += res.skippedOther;
+      sum.renamed.push(...res.renamed);
     }
     importing = false;
     lastImportTrip = name;

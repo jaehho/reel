@@ -403,6 +403,7 @@ pub fn import_window(
     let mut copied = 0usize;
     let mut photos = 0usize;
     let mut copied_bytes = 0u64;
+    let mut renamed: Vec<String> = Vec::new();
 
     for (i, job) in jobs.iter().enumerate() {
         let reserved = |p: &Path| rel_of(p, &dir).is_some_and(|rel| held.contains(&rel));
@@ -437,6 +438,7 @@ pub fn import_window(
                     "local": at.display().to_string(),
                 })),
             );
+            renamed.push(name.to_string());
         }
         record(&[ledger_row(
             &job.fileid,
@@ -462,6 +464,7 @@ pub fn import_window(
         skipped_here,
         skipped_other,
         photos,
+        renamed,
     })
 }
 

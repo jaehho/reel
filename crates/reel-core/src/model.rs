@@ -486,6 +486,9 @@ pub struct ImportResult {
     pub skipped_other: usize,
     /// How many of `copied` are photos.
     pub photos: usize,
+    /// The library names of copied clips whose own name another clip of the trip
+    /// already held, so they took the next free numbered one.
+    pub renamed: Vec<String>,
 }
 
 /// Outcome of relocating footage — one or more clips moved between trips, a trip
