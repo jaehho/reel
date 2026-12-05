@@ -165,6 +165,28 @@ fn earlier_twin(at: &Path, dest: &Path, fileid: &str, proof: &blake3::Hash) -> O
     })
 }
 
+/// Remove the copies an import cut off mid-copy left in `dir` under `prefix`. A
+/// copy in progress holds a lock on its temp file from before its first byte, and
+/// a killed process's lock is gone, so a temp file with bytes in it that takes the
+/// lock belongs to no live import.
+fn sweep_abandoned_copies(dir: &Path, prefix: &std::ffi::OsStr) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for p in entries.filter_map(|e| Some(e.ok()?.path())) {
+        let ours = p
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()));
+        if !ours {
+            continue;
+        }
+        let Ok(f) = File::open(&p) else { continue };
+        if f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) && f.try_lock().is_ok() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 /// Give the proven copy in `tmp` the first free name from `dest` on. A name is
 /// taken with a rename that refuses to replace a file (tempfile's
 /// `persist_noclobber`: renameat2 with RENAME_NOREPLACE, or a hard link and an
@@ -215,12 +237,14 @@ pub(crate) fn copy_clip(
     crate::store::sweep_stale_partials(dir);
     let mut prefix = name.to_os_string();
     prefix.push(PARTIAL_TAG);
+    sweep_abandoned_copies(dir, &prefix);
     // tempfile makes its files 0o600; a clip keeps the mode `File::create` gave
     // it, 0o666 less the umask, so the library reads as it always has.
     let mut tmp = tempfile::Builder::new()
         .prefix(&prefix)
         .permissions(fs::Permissions::from_mode(0o666))
         .tempfile_in(dir)?;
+    tmp.as_file().lock()?;
     let mut hasher = blake3::Hasher::new();
     {
         let mut r = File::open(src)?;

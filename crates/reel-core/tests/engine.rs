@@ -2062,6 +2062,31 @@ fn one_clip_imported_twice_at_once_is_kept_once() {
 }
 
 #[test]
+fn an_import_removes_the_copy_a_killed_import_of_the_clip_left() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    touch(&dcim.join("GX010001.MP4"), 0xA1, 2_000_000, FIRST);
+    let gopro = lib.join("bali/jaeho/gopro");
+    let abandoned = gopro.join("GX010001.MP4.partial.AbC123");
+    let live = gopro.join("GX010001.MP4.partial.Live01");
+    touch(&abandoned, 0xA1, 1_000_000, FIRST);
+    touch(&live, 0xA1, 1_000_000, FIRST);
+    let writer = File::open(&live).unwrap();
+    writer.lock().unwrap();
+    let c = cfg(&lib, &state, Some(dcim));
+
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).expect("import ok");
+    assert_eq!(
+        names_in(&gopro),
+        vec!["GX010001.MP4", "GX010001.MP4.partial.Live01"],
+        "the copy no live import holds is gone, the one being written stays"
+    );
+}
+
+#[test]
 fn share_never_pushes_a_second_clip_over_the_first_ones_cloud_copy() {
     if !have_rclone() {
         eprintln!("rclone not found; skipping same-name share test");
