@@ -196,6 +196,7 @@ pub(crate) fn copy_clip(
         return Err(io::Error::other("a clip's destination has no folder"));
     };
     fs::create_dir_all(dir)?;
+    crate::store::sweep_stale_partials(dir);
     let mut prefix = name.to_os_string();
     prefix.push(PARTIAL_TAG);
     // tempfile makes its files 0o600; a clip keeps the mode `File::create` gave
