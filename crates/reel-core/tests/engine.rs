@@ -2022,6 +2022,46 @@ fn two_imports_racing_for_one_name_each_keep_their_clip() {
 }
 
 #[test]
+fn one_clip_imported_twice_at_once_is_kept_once() {
+    // As above, but both readers hold the same clip: the import that names its
+    // copy second finds the first one's and keeps that.
+    use std::sync::mpsc;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let (dcim_a, dcim_b) = (d.path().join("card-a/DCIM"), d.path().join("card-b/DCIM"));
+    let (a, b) = (dcim_a.join("DJI_0001.MP4"), dcim_b.join("DJI_0001.MP4"));
+    touch(&a, 0xA1, 2_000_000, FIRST);
+    touch(&b, 0xA1, 2_000_000, FIRST);
+    let (ca, cb) = (
+        cfg(&lib, &state, Some(dcim_a)),
+        cfg(&lib, &state, Some(dcim_b)),
+    );
+
+    let (written, wait_for_written) = mpsc::channel();
+    let (named, wait_for_named) = mpsc::channel();
+    let first = std::thread::spawn(move || {
+        reel_core::import_window(&ca, "bali", FIRST, FIRST, |p| {
+            if p.checking {
+                written.send(()).unwrap();
+                wait_for_named.recv().unwrap();
+            }
+        })
+    });
+    wait_for_written.recv().unwrap();
+    let second = reel_core::import_window(&cb, "bali", FIRST, FIRST, |_| {});
+    named.send(()).unwrap();
+    let first = first.join().unwrap();
+
+    assert!(second.expect("the second import ok").renamed.is_empty());
+    assert!(first.expect("the first import ok").renamed.is_empty());
+    let dji = lib.join("bali/jaeho/dji");
+    assert_eq!(names_in(&dji), vec!["DJI_0001.MP4"]);
+    assert_eq!(recorded_copy(&cb, &a), dji.join("DJI_0001.MP4"));
+}
+
+#[test]
 fn share_never_pushes_a_second_clip_over_the_first_ones_cloud_copy() {
     if !have_rclone() {
         eprintln!("rclone not found; skipping same-name share test");

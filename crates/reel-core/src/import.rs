@@ -120,20 +120,21 @@ fn numbered(dest: &Path, n: u32) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Is `p` one of the names [`numbered`] gives `dest`?
-fn is_numbered(p: &Path, dest: &Path) -> bool {
-    let number = || -> Option<u32> {
-        let name = p.file_name()?.to_str()?;
-        let rest = name
-            .strip_prefix(dest.file_stem()?.to_str()?)?
-            .strip_prefix('-')?;
-        let digits = match dest.extension() {
-            Some(ext) => rest.strip_suffix(ext.to_str()?)?.strip_suffix('.')?,
-            None => rest,
-        };
-        digits.parse().ok()
+/// The `n` for which [`numbered`] gives `p` from `dest`: 1 for `dest` itself.
+fn number_in(p: &Path, dest: &Path) -> Option<u32> {
+    if p == dest {
+        return Some(1);
+    }
+    let name = p.file_name()?.to_str()?;
+    let rest = name
+        .strip_prefix(dest.file_stem()?.to_str()?)?
+        .strip_prefix('-')?;
+    let digits = match dest.extension() {
+        Some(ext) => rest.strip_suffix(ext.to_str()?)?.strip_suffix('.')?,
+        None => rest,
     };
-    number().is_some_and(|n| n > 1 && numbered(dest, n) == p)
+    let n: u32 = digits.parse().ok()?;
+    (n > 1 && numbered(dest, n) == p).then_some(n)
 }
 
 /// The files in `dest`'s folder under `dest`'s name or a numbered one.
@@ -143,10 +144,25 @@ fn named_alike(dest: &Path) -> Vec<PathBuf> {
     };
     let mut found: Vec<PathBuf> = entries
         .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| p == dest || is_numbered(p, dest))
+        .filter(|p| number_in(p, dest).is_some())
         .collect();
     found.sort();
     found
+}
+
+/// A copy of the clip in `at` under a lower number than `at`'s, with the same
+/// bytes: one that an import of the same clip running at the same time published
+/// first. Only a lower number counts, so of two such copies the lower one is the
+/// one that stays.
+fn earlier_twin(at: &Path, dest: &Path, fileid: &str, proof: &blake3::Hash) -> Option<PathBuf> {
+    let mine = number_in(at, dest)?;
+    let bytes = fs::metadata(at).ok()?.len();
+    named_alike(dest).into_iter().find(|f| {
+        number_in(f, dest).is_some_and(|n| n < mine)
+            && fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() == bytes)
+            && fileid_of(f).ok().as_deref() == Some(fileid)
+            && durable::hash_file(f).ok().as_ref() == Some(proof)
+    })
 }
 
 /// Give the proven copy in `tmp` the first free name from `dest` on. A name is
@@ -427,6 +443,15 @@ pub fn import_window(
             },
         )
         .map_err(|e| format!("copy failed for {}: {e}", job.base))?;
+        let at = match earlier_twin(&at, &job.dest, &job.fileid, &proof) {
+            Some(twin) => {
+                fs::remove_file(&at)
+                    .and_then(|()| durable::sync_dir(at.parent().unwrap_or(&dir)))
+                    .map_err(|e| format!("couldn't remove a second copy of {}: {e}", job.base))?;
+                twin
+            }
+            None => at,
+        };
         let name = at.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         if name != job.base {
             crate::log::event(
