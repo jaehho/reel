@@ -2360,6 +2360,61 @@ fn the_mend_shares_refusal_gives_brings_the_lost_clip_back() {
     assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == first);
 }
 
+/// The same state when the lost clip's card was cleared, so its cloud copy is its
+/// only one: copy that down beside the file under the next free number, give the
+/// clip's row that name, then Share.
+#[test]
+fn the_mend_for_a_cleared_card_starts_from_the_cloud_copy() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows cloud mend test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let first_id = fileid_of(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let plan = reel_core::plan_reclaim(&c, None, false, |_| {}).unwrap();
+    assert_eq!(reel_core::commit_reclaim(&c, &plan.files).unwrap().deleted, 1);
+    let second = reformat_with_a_new_clip(&card);
+    import_over_the_same_name(&c, &card, "bali", "gopro");
+
+    let gopro = lib.join("bali/jaeho/gopro");
+    fs::copy(
+        cloud.join("bali/jaeho/gopro/GX010001.MP4"),
+        gopro.join("GX010001-2.MP4"),
+    )
+    .unwrap();
+    let renamed: String = fs::read_to_string(c.ledger_path())
+        .unwrap()
+        .lines()
+        .map(|l| {
+            if l.starts_with(&format!("{first_id}\t")) {
+                l.replace("\tGX010001.MP4\t", "\tGX010001-2.MP4\t")
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(c.ledger_path(), renamed).unwrap();
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok once mended");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(fs::read(up.join("GX010001.MP4")).unwrap() == second);
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == first);
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok once mended");
+}
+
 // ---- review: playlist, marks, clip server ----
 
 fn make_trip(lib: &Path, name: &str) -> PathBuf {
