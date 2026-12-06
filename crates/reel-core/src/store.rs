@@ -68,28 +68,39 @@ pub(crate) fn temp_sibling_keep_ext(path: &Path) -> PathBuf {
     ))
 }
 
-/// Delete abandoned scratch files in `dir` — a build killed mid-encode leaves one,
-/// and nothing else ever removes them. They're invisible to `masters_in` (wrong
-/// extension) but counted by the trip's size, so they quietly inflate what the
-/// dashboard reports. Only files older than an hour are touched, which is far
-/// beyond any encode here and keeps this from racing a live writer.
+/// Delete abandoned scratch files in `dir` — a build killed mid-encode or an import
+/// cut off mid-copy leaves one, and nothing else ever removes them. They're
+/// invisible to `masters_in` (wrong extension) but counted by the trip's size, so
+/// they quietly inflate what the dashboard reports. Only files untouched for an
+/// hour are removed, which is far beyond any encode or clip copy here and keeps
+/// this from racing a live writer.
 pub(crate) fn sweep_stale_partials(dir: &Path) {
-    const STALE_SECS: u64 = 3600;
+    const STALE_SECS: i64 = 3600;
+    sweep_partials_changed_before(dir, now_epoch() - STALE_SECS);
+}
+
+/// [`sweep_stale_partials`] with the cutoff given, in epoch seconds. Age is the
+/// status-change time, not the mtime: an import sets its copy's mtime back to the
+/// card's capture time before the copy takes its name, while every write moves
+/// the ctime, which nothing can set back.
+fn sweep_partials_changed_before(dir: &Path, cutoff: i64) {
+    use std::os::unix::fs::MetadataExt;
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.filter_map(|e| e.ok()) {
         let p = e.path();
+        // `.partial` alone is the fixed temp name imports used before they had
+        // names of their own.
         if !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-            n.contains(PARTIAL_TAG) || n.ends_with(".partial.mp4") || n.ends_with(".partial.jpg")
+            n.contains(PARTIAL_TAG)
+                || n.ends_with(".partial")
+                || n.ends_with(".partial.mp4")
+                || n.ends_with(".partial.jpg")
         }) {
             continue;
         }
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_some_and(|age| age.as_secs() > STALE_SECS);
-        if old {
+        if e.metadata()
+            .is_ok_and(|m| m.is_file() && m.ctime() < cutoff)
+        {
             let _ = fs::remove_file(&p);
         }
     }
@@ -225,11 +236,14 @@ impl FileSet {
 /// (whose local trip is already gone, so nothing anchors the compare).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingOp {
-    /// Move one clip's cloud copy `<remote>/<from>/<rel>` → `<remote>/<to>/<rel>`.
+    /// Move one clip's cloud copy `<remote>/<from>/<rel>` → `<remote>/<to>/<rel>`,
+    /// or to `<remote>/<to>/<to_rel>` when the move gave the clip a numbered name
+    /// because its own was taken in `to`.
     Move {
         from: String,
         to: String,
         rel: String,
+        to_rel: Option<String>,
     },
     /// Rename your subtree `<remote>/<old>/<user>` → `<remote>/<new>/<user>`.
     Rename { old: String, new: String },
@@ -238,6 +252,14 @@ pub enum PendingOp {
 }
 
 impl PendingOp {
+    /// Where a move puts the clip in its destination trip.
+    pub fn dest_rel(&self) -> Option<&str> {
+        match self {
+            PendingOp::Move { rel, to_rel, .. } => Some(to_rel.as_deref().unwrap_or(rel)),
+            _ => None,
+        }
+    }
+
     /// The trip this op is "about" for panel grouping (the destination for a
     /// move, since that's the trip the user is looking at).
     pub fn trip(&self) -> &str {
@@ -249,8 +271,9 @@ impl PendingOp {
     }
 }
 
-/// The owed-op queue. Rows are `when\tkind\ta\tb\tc`; extra columns are unused
-/// per kind. Order is preserved so a move then a rename replay in sequence.
+/// The owed-op queue. Rows are `when\tkind\ta\tb\tc` (`move2` adds a `d`); extra
+/// columns are unused per kind. Order is preserved so a move then a rename replay
+/// in sequence.
 #[derive(Default)]
 pub struct Pending {
     pub rows: Vec<(i64, PendingOp)>,
@@ -274,6 +297,13 @@ impl Pending {
                         from: tsv_unescape(f[2]),
                         to: tsv_unescape(f[3]),
                         rel: tsv_unescape(f[4]),
+                        to_rel: None,
+                    },
+                    "move2" if f.len() >= 6 => PendingOp::Move {
+                        from: tsv_unescape(f[2]),
+                        to: tsv_unescape(f[3]),
+                        rel: tsv_unescape(f[4]),
+                        to_rel: Some(tsv_unescape(f[5])),
                     },
                     "rename" if f.len() >= 4 => PendingOp::Rename {
                         old: tsv_unescape(f[2]),
@@ -297,11 +327,32 @@ impl Pending {
         let mut s = String::new();
         for (when, op) in &self.rows {
             let line = match op {
-                PendingOp::Move { from, to, rel } => format!(
+                PendingOp::Move {
+                    from,
+                    to,
+                    rel,
+                    to_rel: None,
+                } => format!(
                     "{when}\tmove\t{}\t{}\t{}",
                     tsv_escape(from),
                     tsv_escape(to),
                     tsv_escape(rel)
+                ),
+                // A kind of its own, not a sixth column on "move": a build from
+                // before numbered names skips a kind it doesn't know, but reads a
+                // "move" row by its first five columns and would replay this one
+                // onto the plain name, over the cloud clip the number avoids.
+                PendingOp::Move {
+                    from,
+                    to,
+                    rel,
+                    to_rel: Some(to_rel),
+                } => format!(
+                    "{when}\tmove2\t{}\t{}\t{}\t{}",
+                    tsv_escape(from),
+                    tsv_escape(to),
+                    tsv_escape(rel),
+                    tsv_escape(to_rel)
                 ),
                 PendingOp::Rename { old, new } => {
                     format!("{when}\trename\t{}\t{}\t", tsv_escape(old), tsv_escape(new))
@@ -413,4 +464,45 @@ pub(crate) fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
         let _ = crate::durable::sync_dir(parent);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_live_copy_whose_mtime_was_set_back_survives_the_sweep() {
+        let d = tempfile::tempdir().unwrap();
+        let copy = d.path().join("GX010001.MP4.partial.AbC123");
+        let f = fs::File::create(&copy).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        sweep_stale_partials(d.path());
+        assert!(copy.exists());
+    }
+
+    #[test]
+    fn an_abandoned_copy_is_swept_and_nothing_else() {
+        let d = tempfile::tempdir().unwrap();
+        for name in [
+            "GX010001.MP4",
+            "GX010001.MP4.partial.AbC123",
+            "GX010001.partial",
+            "x.partial.mp4",
+        ] {
+            fs::write(d.path().join(name), b"x").unwrap();
+        }
+        sweep_partials_changed_before(d.path(), now_epoch() + 1);
+        assert_eq!(names(d.path()), vec!["GX010001.MP4"]);
+    }
 }

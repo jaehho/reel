@@ -22,14 +22,18 @@
 //! Pure engine — no GUI dep, so it's exercised headlessly in `tests/engine.rs`.
 
 use crate::config::Config;
+use crate::durable;
+use crate::import::{held_names, named_alike, number_in, numbered, MAX_SAME_NAME};
 use crate::ledger::Ledger;
-use crate::media::{masters_in, native_proxy_of, rel_stem, under};
+use crate::media::{fileid_of, masters_in, native_proxy_of, rel_stem, under};
 use crate::model::{Mark, MoveResult};
 use crate::rclone;
 use crate::review::{read_marks, update_marks, write_marks};
-use crate::store::{forget_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp};
+use crate::store::{forget_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp, PARTIAL_TAG};
+use crate::sync::rel_of;
 use crate::trips::{set_trip_meta, trip_meta};
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -103,7 +107,7 @@ fn owner_and_subdir(master: &Path, trip_dir: &Path) -> Option<(String, String)> 
 /// — matching nothing, so the files moved and the ledger silently didn't follow.
 /// A later `delete_trip` on the source would then tombstone that clip's content id
 /// and make it un-reimportable.
-fn row_rel(person: &str, camera: &str, base: &str) -> String {
+pub(crate) fn row_rel(person: &str, camera: &str, base: &str) -> String {
     if camera.is_empty() {
         format!("{person}/{base}")
     } else {
@@ -173,36 +177,108 @@ fn relocate(src: &Path, dst: &Path) -> io::Result<()> {
     fs::remove_file(src)
 }
 
+/// Move a file to `dst` without ever replacing one there: a hard link and an
+/// unlink where the filesystem has links, else a copy through a temp file that
+/// takes the name with tempfile's `persist_noclobber`. Either way a file that
+/// holds `dst` already, or takes it in the meantime (an import publishing beside
+/// us), fails this with `AlreadyExists` instead of being overwritten. The new
+/// name is synced into every folder up to `lib` before the old one goes, and if
+/// the old one can't go, the new one is taken back, so the clip is never in
+/// neither place and never left in both.
+fn relocate_beside(src: &Path, dst: &Path, lib: &Path) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
+        return Err(io::Error::other("a move's destination has no folder"));
+    };
+    fs::create_dir_all(dir)?;
+    let let_go_of_src = || {
+        durable::sync_dirs_up_to(dir, lib)
+            .and_then(|()| fs::remove_file(src))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(dst);
+            })
+    };
+    match fs::hard_link(src, dst) {
+        Ok(()) => return let_go_of_src(),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {} // another device, or a filesystem without links
+    }
+    // The temp file follows the import's protocol (its partial tag, so Share
+    // leaves it out, and a lock held from before its first byte, so an import's
+    // sweep of abandoned copies leaves it alone while this copy runs).
+    let mut prefix = name.to_os_string();
+    prefix.push(PARTIAL_TAG);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .permissions(fs::metadata(src)?.permissions())
+        .tempfile_in(dir)?;
+    tmp.as_file().lock()?;
+    io::copy(&mut File::open(src)?, tmp.as_file_mut())?;
+    if let Ok(mt) = fs::metadata(src).and_then(|m| m.modified()) {
+        let _ = tmp.as_file().set_modified(mt);
+    }
+    durable::sync_file(tmp.as_file(), tmp.path())?;
+    tmp.persist_noclobber(dst).map_err(|e| e.error)?;
+    let_go_of_src()
+}
+
+/// `name` with its leading `stem` swapped for `new_stem`, the way a master's
+/// derived files follow it to a numbered name; `name` as it is when the stem
+/// doesn't lead it.
+fn restemmed(name: &str, stem: &str, new_stem: &str) -> String {
+    match name.strip_prefix(stem) {
+        Some(rest) => format!("{new_stem}{rest}"),
+        None => name.to_string(),
+    }
+}
+
 /// Move the sidecars that live beside a master and share its stem: the camera's
 /// native proxy (`.LRF`/`.LRV`) and thumbnail (`.THM`). Best-effort — a missing
-/// sidecar is normal.
-fn move_sidecars(master_src: &Path, master_dst: &Path) {
-    if let Some(np) = native_proxy_of(master_src) {
-        if let (Some(base), Some(dstdir)) = (np.file_name(), master_dst.parent()) {
-            let _ = relocate(&np, &dstdir.join(base));
-        }
-    }
-    if let (Some(stem), Some(srcdir), Some(dstdir)) = (
+/// sidecar is normal, and one whose name is taken at the destination stays where
+/// it is.
+///
+/// A master that took a numbered name takes its sidecars along under its new
+/// stem. A GoPro `GL…LRV` pairs with its master by the camera's numbering, which
+/// a numbered name lacks, so it lands as `<new stem>.LRV`, kept but unpaired.
+fn move_sidecars(master_src: &Path, master_dst: &Path, lib: &Path) {
+    let (Some(stem), Some(new_stem), Some(srcdir), Some(dstdir)) = (
         master_src.file_stem().and_then(|s| s.to_str()),
+        master_dst.file_stem().and_then(|s| s.to_str()),
         master_src.parent(),
         master_dst.parent(),
-    ) {
-        for ext in ["THM", "thm"] {
-            let thm = srcdir.join(format!("{stem}.{ext}"));
-            if thm.is_file() {
-                let _ = relocate(&thm, &dstdir.join(format!("{stem}.{ext}")));
-            }
+    ) else {
+        return;
+    };
+    let renamed = stem != new_stem;
+    if let Some(np) = native_proxy_of(master_src) {
+        if let Some(base) = np.file_name().and_then(|s| s.to_str()) {
+            let to = match (renamed, np.extension().and_then(|s| s.to_str())) {
+                (false, _) => base.to_string(),
+                (true, _) if base.starts_with(stem) => restemmed(base, stem, new_stem),
+                (true, Some(ext)) => format!("{new_stem}.{ext}"),
+                (true, None) => new_stem.to_string(),
+            };
+            let _ = relocate_beside(&np, &dstdir.join(to), lib);
+        }
+    }
+    for ext in ["THM", "thm"] {
+        let thm = srcdir.join(format!("{stem}.{ext}"));
+        if thm.is_file() {
+            let _ = relocate_beside(&thm, &dstdir.join(format!("{new_stem}.{ext}")), lib);
         }
     }
 }
 
-/// Move a master's cached review proxy, if one was built. `rel_stem` is identical
-/// in source and destination (same `<person>/<camera>/<base>`), so the cache name
-/// carries over untouched. Returns whether one moved (unused today, handy later).
-fn move_cached_proxy(src_dir: &Path, dst_dir: &Path, stem: &str) -> bool {
+/// Move a master's cached review proxy, if one was built, from its `rel_stem` in
+/// the source to the one it has in the destination (the same unless the move
+/// gave it a numbered name). Returns whether one moved (unused today, handy
+/// later).
+fn move_cached_proxy(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str) -> bool {
     let from = src_dir.join(".proxies").join(format!("{stem}.mp4"));
     if from.is_file() {
-        let _ = relocate(&from, &dst_dir.join(".proxies").join(format!("{stem}.mp4")));
+        let _ = relocate(
+            &from,
+            &dst_dir.join(".proxies").join(format!("{new_stem}.mp4")),
+        );
         true
     } else {
         false
@@ -210,17 +286,19 @@ fn move_cached_proxy(src_dir: &Path, dst_dir: &Path, stem: &str) -> bool {
 }
 
 /// Move the cut clips derived from one master (`clips/<stem>_c*`) into the
-/// destination's `clips/`, so a move after a cut keeps the cut intact. Returns
-/// how many moved.
-fn move_cut_clips(src_dir: &Path, dst_dir: &Path, stem: &str) -> usize {
+/// destination's `clips/` under the master's stem there, so a move after a cut
+/// keeps the cut intact. A cut whose name is taken there belongs to another clip
+/// and is never replaced: this one stays in the source, where a merge's
+/// `carry_orphan_cuts` picks it up under a suffixed name. Returns how many moved.
+fn move_cut_clips(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str, lib: &Path) -> usize {
     let prefix = format!("{stem}_c");
     let mut moved = 0;
     if let Ok(rd) = fs::read_dir(src_dir.join("clips")) {
         for e in rd.filter_map(|e| e.ok()) {
             let p = e.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with(&prefix) && relocate(&p, &dst_dir.join("clips").join(name)).is_ok()
-            {
+            let to = dst_dir.join("clips").join(restemmed(name, stem, new_stem));
+            if name.starts_with(&prefix) && relocate_beside(&p, &to, lib).is_ok() {
                 moved += 1;
             }
         }
@@ -270,15 +348,38 @@ struct Plan {
     master_src: PathBuf,
     master_dst: PathBuf,
     rel: String,       // <subdir>/base, whatever its depth — the cloud-relative path
+    new_rel: String,   // the same in `dest`: `rel`, or `rel` with a numbered base
     stem: String,      // rel_stem, for proxies/clips
+    new_stem: String,  // rel_stem in `dest`
     needs_cloud: bool, // this clip has a copy in the cloud that must follow
     old_abs: String,   // marks key on this
     new_abs: String,
 }
 
+/// Is the clip at `src` already in `dest`'s folder, under `dest`'s name or a
+/// numbered one, or claimed by an earlier plan of this move? Same content id and
+/// size, the import's test for "the same clip".
+fn already_there(src: &Path, dest: &Path, claimed: &HashMap<PathBuf, PathBuf>) -> bool {
+    let bytes = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let id = OnceCell::new();
+    let same = |other: &Path| {
+        fs::metadata(other).is_ok_and(|m| m.is_file() && m.len() == bytes)
+            && id
+                .get_or_init(|| fileid_of(src).ok())
+                .as_deref()
+                .is_some_and(|mine| fileid_of(other).ok().as_deref() == Some(mine))
+    };
+    named_alike(dest).iter().any(|p| same(p))
+        || claimed
+            .iter()
+            .any(|(to, from)| number_in(to, dest).is_some() && same(from))
+}
+
 /// Move `masters` (absolute library paths) into `dest`, creating `dest` if new.
 /// The selection may span several source trips; each clip's `<person>/<camera>`
-/// subpath is preserved. Clips already present in `dest` are left alone (dedup).
+/// subpath is preserved. A clip already in `dest` is left alone (dedup). A
+/// different clip whose name `dest` already has takes the next free numbered
+/// name, as import names it (`import::held_names`), and is listed in `renamed`.
 pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveResult, String> {
     if !valid_trip(dest) {
         return Err(format!("invalid trip name: {dest:?}"));
@@ -289,14 +390,16 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
     // ---- plan every move up front (no disk changes yet) ----
     let mut plans: Vec<Plan> = Vec::new();
     let mut skipped = 0usize;
-    // Destinations already spoken for by an earlier plan. The `exists()` check
-    // below only sees the filesystem, and nothing is written until the move loop —
-    // so two selected masters that resolve to the same `<subdir>/<base>` (the same
-    // camera filename in two different trips, exactly what `dedup` exists to
-    // surface) would both pass it, and `relocate`'s `fs::rename` would silently
-    // replace the first with the second. One clip's bytes gone, reported as
-    // "moved 2", and two content ids left pointing at one file.
-    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    // A name the destination's ledger, baseline or cloud listing holds belongs to
+    // a clip that may have no local file (archived, or freed by the reclaim), and
+    // the next Share would push a clip moved onto that name over its only copy.
+    let held = held_names(cfg, &Ledger::load(&cfg.ledger_path()), dest);
+    // Destinations already spoken for by an earlier plan, and the master each
+    // came from. Nothing is written until the move loop, so two selected masters
+    // that resolve to the same `<subdir>/<base>` (the same camera filename in two
+    // different trips, exactly what `dedup` exists to surface) would otherwise
+    // both pick the same free name.
+    let mut claimed: HashMap<PathBuf, PathBuf> = HashMap::new();
     for m in masters {
         let src = PathBuf::from(m);
         if !under(&src, &cfg.lib) || !src.is_file() {
@@ -315,23 +418,55 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
         };
         let base = src.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         let rel = format!("{subdir}/{base}");
-        let master_dst = dst_dir.join(&subdir).join(base);
-        if master_dst.exists() || !claimed.insert(master_dst.clone()) {
+        let named = dst_dir.join(&subdir).join(base);
+        if already_there(&src, &named, &claimed) {
             skipped += 1; // the destination already owns this clip, or a peer claimed it
             continue;
         }
+        let free = (1..=MAX_SAME_NAME).map(|n| numbered(&named, n)).find(|p| {
+            !p.exists()
+                && !claimed.contains_key(p)
+                && !rel_of(p, &dst_dir).is_some_and(|r| held.contains(&r))
+        });
+        let Some(master_dst) = free else {
+            skipped += 1; // every numbered name is taken; leave the clip where it is
+            continue;
+        };
+        claimed.insert(master_dst.clone(), src.clone());
+        let Some(new_rel) = rel_of(&master_dst, &dst_dir) else {
+            continue;
+        };
         let needs_cloud = person != cfg.user || is_shared(&src_dir);
         plans.push(Plan {
             src_dir: src_dir.clone(),
             src_trip,
             stem: rel_stem(&src, &src_dir),
+            new_stem: rel_stem(&master_dst, &dst_dir),
             master_src: src,
             master_dst: master_dst.clone(),
             rel,
+            new_rel,
             needs_cloud,
             old_abs: m.clone(),
             new_abs: master_dst.display().to_string(),
         });
+    }
+
+    // A file two ledger rows record holds only one of their clips. Moving it would
+    // carry the first row, maybe the other clip's, and leave one row per path,
+    // which hides the state from Share's refusal while the other clip's cloud copy
+    // is still the one the next Share replaces.
+    let mut by_trip: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+    for p in &plans {
+        by_trip.entry(&p.src_trip).or_default().insert(&p.rel);
+    }
+    for (trip, rels) in &by_trip {
+        if let Some(doubled) = crate::push::doubled_among(cfg, trip, |r| rels.contains(r)) {
+            return Err(format!(
+                "Move stopped before it could carry one clip's row onto another's file: {doubled}. {}; nothing moved",
+                crate::push::doubled_paths_advice(cfg, trip)
+            ));
+        }
     }
 
     if plans.is_empty() {
@@ -342,29 +477,48 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
             marks: 0,
             skipped,
             cloud_synced: true,
+            renamed: Vec::new(),
         });
     }
 
     // ---- move the files ----
-    // (src_trip, rel) of each clip whose bytes actually landed — the ledger rows to
-    // repoint. Applied after the loop, not during: `relocate` falls back to a full
-    // copy across devices, and holding the ledger across that would let a concurrent
-    // import's rows disappear under us.
-    let mut repoint: Vec<(String, String)> = Vec::new();
+    // (src_trip, rel, new base) of each clip whose bytes actually landed — the
+    // ledger rows to repoint. Applied after the loop, not during: `relocate_beside`
+    // falls back to a full copy across devices, and holding the ledger across that
+    // would let a concurrent import's rows disappear under us.
+    let mut repoint: Vec<(String, String, String, &Path)> = Vec::new();
     let mut moved = 0usize;
     let mut clips = 0usize;
+    let mut renamed: Vec<String> = Vec::new();
     let mut migrations: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
     let mut moved_plans: Vec<&Plan> = Vec::new();
 
     for p in &plans {
-        if relocate(&p.master_src, &p.master_dst).is_err() {
+        if relocate_beside(&p.master_src, &p.master_dst, &cfg.lib).is_err() {
             continue; // leave everything else consistent; just don't count it
         }
-        move_sidecars(&p.master_src, &p.master_dst);
-        move_cached_proxy(&p.src_dir, &dst_dir, &p.stem);
-        clips += move_cut_clips(&p.src_dir, &dst_dir, &p.stem);
+        move_sidecars(&p.master_src, &p.master_dst, &cfg.lib);
+        move_cached_proxy(&p.src_dir, &dst_dir, &p.stem, &p.new_stem);
+        clips += move_cut_clips(&p.src_dir, &dst_dir, &p.stem, &p.new_stem, &cfg.lib);
+        let new_base = p
+            .master_dst
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if p.new_rel != p.rel {
+            crate::log::event(
+                crate::log::Level::Info,
+                "engine",
+                "move: a clip's name was taken in the trip, so it has the next free one",
+                Some(serde_json::json!({
+                    "from": p.old_abs, "to": p.new_abs,
+                })),
+            );
+            renamed.push(new_base.clone());
+        }
         // ledger: repoint this clip's owner to the destination trip (applied below).
-        repoint.push((p.src_trip.clone(), p.rel.clone()));
+        repoint.push((p.src_trip.clone(), p.rel.clone(), new_base, &p.master_dst));
         migrations
             .entry(p.src_dir.clone())
             .or_default()
@@ -373,13 +527,29 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
         moved_plans.push(p);
     }
     Ledger::update(&cfg.ledger_path(), |l| {
-        for (src_trip, rel) in &repoint {
-            if let Some(row) = l
-                .rows
-                .iter_mut()
-                .find(|r| &r.trip == src_trip && rel == &row_rel(&r.person, &r.camera, &r.base))
-            {
+        for (src_trip, rel, new_base, landed) in &repoint {
+            let at: Vec<usize> = (0..l.rows.len())
+                .filter(|&i| {
+                    let r = &l.rows[i];
+                    &r.trip == src_trip && rel == &row_rel(&r.person, &r.camera, &r.base)
+                })
+                .collect();
+            // Two rows on one path are refused above; should a concurrent import add
+            // one after that check, carry the row of the clip the file holds.
+            let pick = match at.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                several => {
+                    let held = fileid_of(landed).ok();
+                    several
+                        .iter()
+                        .copied()
+                        .find(|&i| Some(&l.rows[i].id) == held.as_ref())
+                }
+            };
+            if let Some(row) = pick.map(|i| &mut l.rows[i]) {
                 row.trip = dest.to_string();
+                row.base = new_base.clone();
             }
         }
     })
@@ -449,6 +619,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
                             from: p.src_trip.clone(),
                             to: dest.to_string(),
                             rel: p.rel.clone(),
+                            to_rel: (p.new_rel != p.rel).then(|| p.new_rel.clone()),
                         },
                     );
                 }
@@ -464,6 +635,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
             Some(serde_json::json!({
                 "dest": dest, "moved": moved, "clips": clips,
                 "marks": marks, "skipped": skipped, "cloud_synced": cloud_synced,
+                "renamed": renamed.len(),
             })),
         );
     }
@@ -474,6 +646,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
         marks,
         skipped,
         cloud_synced,
+        renamed,
     })
 }
 
@@ -492,7 +665,7 @@ fn sync_cloud_moves(cfg: &Config, plans: &[&Plan], dest: &str, any_cloud: bool) 
     let mut ok = true;
     for p in plans.iter().filter(|p| p.needs_cloud) {
         let from = format!("{}/{}/{}", remote, p.src_trip, p.rel);
-        let to = format!("{}/{}/{}", remote, dest, p.rel);
+        let to = format!("{}/{}/{}", remote, dest, p.new_rel);
         ok &= rclone::move_path(&from, &to).unwrap_or(false);
     }
     ok
@@ -513,7 +686,7 @@ fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str) {
         let size = std::fs::metadata(&p.master_dst)
             .map(|m| m.len())
             .unwrap_or(0);
-        adds.push((p.rel.clone(), size));
+        adds.push((p.new_rel.clone(), size));
     }
     let _ = FileSet::update(&cfg.base_path(dest), |b| {
         for (rel, size) in &adds {
@@ -634,6 +807,7 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
         marks: n_marks,
         skipped: 0,
         cloud_synced,
+        renamed: Vec::new(),
     })
 }
 

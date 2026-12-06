@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 /// the baseline. The reader being stricter than every writer meant those clips were
 /// never in L, so `L✗ B✓ R✓` classified them cloud-only **forever**: present on
 /// disk, permanently reported as missing, and impossible to clear.
-fn rel_of(master: &Path, trip_dir: &Path) -> Option<String> {
+pub(crate) fn rel_of(master: &Path, trip_dir: &Path) -> Option<String> {
     let rel = master.strip_prefix(trip_dir).ok()?;
     if rel.components().count() < 2 {
         return None; // no owner folder → no provenance, not a in_cloud clip
@@ -236,7 +236,7 @@ fn pending_move_rels(pending: &Pending, trip: &str) -> HashSet<String> {
         .rows
         .iter()
         .filter_map(|(_, o)| match o {
-            PendingOp::Move { to, rel, .. } if to == trip => Some(rel.clone()),
+            PendingOp::Move { to, .. } if to == trip => o.dest_rel().map(str::to_string),
             _ => None,
         })
         .collect()
@@ -465,9 +465,9 @@ pub fn brief(cfg: &Config, trip: &str, masters: &[PathBuf], trip_dir: &Path) -> 
 fn replay(cfg: &Config, op: &PendingOp) -> bool {
     let remote = cfg.remote.trim_end_matches('/');
     match op {
-        PendingOp::Move { from, to, rel } => rclone::move_path(
+        PendingOp::Move { from, to, rel, .. } => rclone::move_path(
             &format!("{remote}/{from}/{rel}"),
-            &format!("{remote}/{to}/{rel}"),
+            &format!("{remote}/{to}/{}", op.dest_rel().unwrap_or(rel)),
         )
         .unwrap_or(false),
         PendingOp::Rename { old, new } => rclone::move_path(

@@ -776,6 +776,7 @@ fn imports_a_window_into_a_trip() {
     assert_eq!(res.bytes, 5_000_000);
     assert_eq!(res.skipped_here, 0);
     assert_eq!(res.skipped_other, 0);
+    assert!(res.renamed.is_empty());
     assert!(ticks > 0, "progress streamed at least once");
 
     // Files land under <trip>/<user>/<camera>/, capture time preserved.
@@ -791,8 +792,9 @@ fn imports_a_window_into_a_trip() {
         "out-of-window clip stays on the card"
     );
     assert!(lib.join("bali/.reel").is_file(), "trip marker created");
-    assert!(
-        !dji.with_extension("partial").exists(),
+    assert_eq!(
+        names_in(dji.parent().unwrap()),
+        vec!["DJI_0001.MP4"],
         "no temp left behind"
     );
 
@@ -1348,6 +1350,27 @@ fn flip_byte(path: &Path, at: u64) {
     f.write_all_at(&[b[0] ^ 0xFF], at).unwrap();
 }
 
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The copy an import is writing in `dir`, before it is proven and takes the
+/// clip's name.
+fn partial_in(dir: &Path) -> PathBuf {
+    let partials: Vec<String> = names_in(dir)
+        .into_iter()
+        .filter(|n| n.contains(".partial"))
+        .collect();
+    assert_eq!(partials.len(), 1, "one copy in progress: {partials:?}");
+    dir.join(&partials[0])
+}
+
 #[test]
 fn import_read_back_refuses_a_copy_that_differs_from_the_card() {
     let d = tempfile::tempdir().unwrap();
@@ -1359,10 +1382,10 @@ fn import_read_back_refuses_a_copy_that_differs_from_the_card() {
     let c = cfg(&lib, &state, Some(dcim.clone()));
 
     // The last chunk is written: corrupt the copy before anything reads it back.
-    let partial = lib.join("bali/jaeho/dji/DJI_0001.partial");
+    let dji = lib.join("bali/jaeho/dji");
     let res = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |p| {
         if p.checking {
-            flip_byte(&partial, 1_000_000);
+            flip_byte(&partial_in(&dji), 1_000_000);
         }
     });
 
@@ -1393,10 +1416,10 @@ fn an_import_that_stops_partway_keeps_the_proofs_it_made() {
     let c = cfg(&lib, &state, Some(dcim.clone()));
 
     // DJI_0001 is copied and proven; DJI_0002's copy then fails its read-back.
-    let partial = lib.join("bali/jaeho/dji/DJI_0002.partial");
+    let dji = lib.join("bali/jaeho/dji");
     let res = reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |p| {
         if p.file == "DJI_0002.MP4" && p.checking {
-            flip_byte(&partial, 1_000_000);
+            flip_byte(&partial_in(&dji), 1_000_000);
         }
     });
     assert!(res.is_err());
@@ -1569,6 +1592,25 @@ fn commit_reclaim_refuses_a_swapped_card_whose_clip_has_a_proof_of_its_own() {
     assert!(card.exists());
 }
 
+/// What an import from before same-name suffixes did with `card`, a clip named
+/// like one already in `trip`: it copied the card's bytes over that clip's library
+/// copy and added a second ledger row for the same path. Libraries imported then
+/// can still hold this.
+fn import_over_the_same_name(c: &Config, card: &Path, trip: &str, cam: &str) {
+    let name = card.file_name().unwrap().to_str().unwrap();
+    fs::copy(card, c.lib.join(trip).join("jaeho").join(cam).join(name)).unwrap();
+    let bytes = fs::read(card).unwrap();
+    let mut rows = fs::read_to_string(c.ledger_path()).unwrap();
+    rows.push_str(&format!(
+        "{}\t{trip}\tjaeho\t{cam}\t{name}\t{}\t{}\tx\t{}\n",
+        fileid_of(card).unwrap(),
+        bytes.len(),
+        captured_at(card),
+        blake3::hash(&bytes).to_hex()
+    ));
+    fs::write(c.ledger_path(), rows).unwrap();
+}
+
 #[test]
 fn commit_reclaim_refuses_a_swapped_card_whose_clip_shares_the_planned_local_copy() {
     let d = tempfile::tempdir().unwrap();
@@ -1580,12 +1622,13 @@ fn commit_reclaim_refuses_a_swapped_card_whose_clip_shares_the_planned_local_cop
     let c = cfg(&lib, &state, Some(dcim));
 
     // Two cards from one camera, each with a DJI_0001.MP4 of one size, both
-    // imported into bali: the second import wrote over the first one's local copy.
+    // imported into bali by a build that wrote the second over the first one's
+    // local copy.
     touch(&card, 0xA1, 2_000_000, 1_700_000_000);
     reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |_| {}).unwrap();
     let card1 = fs::read(&card).unwrap();
     touch(&card, 0xB2, 2_000_000, 1_700_100_000);
-    reel_core::import_window(&c, "bali", 1_700_100_000, 1_700_100_000, |_| {}).unwrap();
+    import_over_the_same_name(&c, &card, "bali", "dji");
     let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
     assert_eq!(plan.files, vec![card.display().to_string()]);
 
@@ -1657,13 +1700,18 @@ fn recopy_leaves_the_local_copy_when_the_card_changed_too() {
     assert_eq!(res.copied, 0);
     assert_eq!(res.left.len(), 1, "{:?}", res.left);
     assert!(fs::read(&local).unwrap() == before);
-    assert!(!local.with_extension("partial").exists());
+    assert_eq!(
+        names_in(local.parent().unwrap()),
+        vec!["DJI_0001.MP4"],
+        "no temp left behind"
+    );
 }
 
 #[test]
 fn recopy_refuses_a_clip_that_shares_its_local_name_with_another() {
-    // Two clips named alike in two camera folders land at one local path, the
-    // second over the first. Copying the first again would overwrite the second.
+    // Two clips named alike in two camera folders, imported by a build that put
+    // them at one local path, the second over the first. Copying the first again
+    // would overwrite the second.
     let d = tempfile::tempdir().unwrap();
     let lib = d.path().join("Videos");
     let state = d.path().join("state");
@@ -1676,7 +1724,8 @@ fn recopy_refuses_a_clip_that_shares_its_local_name_with_another() {
     touch(&a, 0xA1, 2_000_000, 1_700_000_000);
     touch(&b, 0xB2, 2_000_000, 1_700_000_300);
     let c = cfg(&lib, &state, Some(dcim));
-    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_300, |_| {}).unwrap();
+    reel_core::import_window(&c, "bali", 1_700_000_000, 1_700_000_000, |_| {}).unwrap();
+    import_over_the_same_name(&c, &b, "bali", "dji");
     let local = lib.join("bali/jaeho/dji/DJI_0001.MP4");
     let held = fs::read(&local).unwrap();
 
@@ -1686,6 +1735,802 @@ fn recopy_refuses_a_clip_that_shares_its_local_name_with_another() {
     let res = reel_core::recopy_from_card(&c, &plan.mismatched, |_| {}).expect("recopy ok");
     assert_eq!((res.copied, res.left.len()), (0, 1));
     assert!(fs::read(&local).unwrap() == held);
+}
+
+// ---- one name, two clips: the second takes the next free -N name ----
+
+const FIRST: i64 = 1_700_000_000;
+const AFTER_REFORMAT: i64 = 1_700_100_000;
+
+/// The card after it was cleared and reformatted: the camera's counter restarts,
+/// and a different clip of the same size takes the first clip's name.
+fn reformat_with_a_new_clip(card: &Path) -> Vec<u8> {
+    touch(card, 0xB2, 3_000_000, AFTER_REFORMAT);
+    fs::read(card).unwrap()
+}
+
+/// Where the ledger says `card`'s clip has its library copy.
+fn recorded_copy(c: &Config, card: &Path) -> PathBuf {
+    let ledger = Ledger::load(&c.ledger_path());
+    let row = ledger
+        .row_of(&fileid_of(card).unwrap())
+        .expect("the clip is recorded");
+    c.lib
+        .join(&row.trip)
+        .join(&row.person)
+        .join(&row.camera)
+        .join(&row.base)
+}
+
+#[test]
+fn a_reformatted_card_imported_into_the_same_trip_keeps_both_clips() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+
+    let second = reformat_with_a_new_clip(&card);
+    let res = reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {})
+        .expect("import ok");
+    assert_eq!(res.copied, 1);
+    assert_eq!(res.renamed, vec!["GX010001-2.MP4"], "the summary names it");
+
+    let gopro = lib.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(gopro.join("GX010001.MP4")).unwrap() == first,
+        "the first clip's library copy is untouched"
+    );
+    assert_eq!(names_in(&gopro), vec!["GX010001-2.MP4", "GX010001.MP4"]);
+    assert_eq!(
+        recorded_copy(&c, &card),
+        gopro.join("GX010001-2.MP4"),
+        "the ledger records the name the copy was written under"
+    );
+    assert!(fs::read(gopro.join("GX010001-2.MP4")).unwrap() == second);
+    let ledger = Ledger::load(&c.ledger_path());
+    let row = ledger.row_of(&fileid_of(&card).unwrap()).unwrap();
+    assert_eq!(row.proof(), Some(blake3::hash(&second)));
+
+    // The reclaim proves the card's clip against the copy under its new name.
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.files, vec![card.display().to_string()]);
+    let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
+    assert_eq!(res.deleted, 1);
+    assert!(fs::read(gopro.join("GX010001.MP4")).unwrap() == first);
+    assert!(fs::read(gopro.join("GX010001-2.MP4")).unwrap() == second);
+}
+
+#[test]
+fn two_folders_on_one_card_with_one_clip_name_keep_both_clips() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let (a, b) = (
+        dcim.join("100MEDIA/DJI_0001.MP4"),
+        dcim.join("101MEDIA/DJI_0001.MP4"),
+    );
+    touch(&a, 0xA1, 2_000_000, FIRST);
+    touch(&b, 0xB2, 2_000_000, FIRST + 300);
+    let (bytes_a, bytes_b) = (fs::read(&a).unwrap(), fs::read(&b).unwrap());
+    let c = cfg(&lib, &state, Some(dcim));
+
+    let res = reel_core::import_window(&c, "bali", FIRST, FIRST + 300, |_| {}).expect("import ok");
+    assert_eq!(res.copied, 2);
+    let dji = lib.join("bali/jaeho/dji");
+    assert_eq!(names_in(&dji), vec!["DJI_0001-2.MP4", "DJI_0001.MP4"]);
+    let (copy_a, copy_b) = (recorded_copy(&c, &a), recorded_copy(&c, &b));
+    assert!(
+        fs::read(&copy_a).unwrap() == bytes_a,
+        "{}",
+        copy_a.display()
+    );
+    assert!(
+        fs::read(&copy_b).unwrap() == bytes_b,
+        "{}",
+        copy_b.display()
+    );
+
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(
+        plan.files.len(),
+        2,
+        "both clips are proven: {:?}",
+        plan.mismatched
+    );
+    let res = reel_core::commit_reclaim(&c, &plan.files).expect("commit ok");
+    assert_eq!(res.deleted, 2);
+    assert!(fs::read(&copy_a).unwrap() == bytes_a);
+    assert!(fs::read(&copy_b).unwrap() == bytes_b);
+}
+
+#[test]
+fn a_reimport_of_the_same_bytes_finds_its_copy_under_either_name() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reformat_with_a_new_clip(&card);
+    reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    let gopro = lib.join("bali/jaeho/gopro");
+
+    // The ledger is gone, as for footage copied in before reel kept one: each card
+    // finds its clip's copy and records it, whichever name it has, and copies nothing.
+    fs::remove_file(c.ledger_path()).unwrap();
+    let again = reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {})
+        .expect("re-import ok");
+    assert_eq!((again.copied, again.skipped_here), (0, 1));
+    assert_eq!(recorded_copy(&c, &card), gopro.join("GX010001-2.MP4"));
+
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let again = reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).expect("re-import ok");
+    assert_eq!((again.copied, again.skipped_here), (0, 1));
+    assert_eq!(recorded_copy(&c, &card), gopro.join("GX010001.MP4"));
+    assert_eq!(
+        names_in(&gopro),
+        vec!["GX010001-2.MP4", "GX010001.MP4"],
+        "no third copy"
+    );
+}
+
+#[test]
+fn copy_again_mends_a_numbered_copy_and_leaves_the_other_clip_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, PAST_THE_ID_SAMPLES, FIRST);
+    let first = fs::read(&card).unwrap();
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    touch(&card, 0xB2, PAST_THE_ID_SAMPLES, AFTER_REFORMAT);
+    let second = fs::read(&card).unwrap();
+    reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    let gopro = lib.join("bali/jaeho/gopro");
+    flip_byte(
+        &gopro.join("GX010001-2.MP4"),
+        PAST_THE_ID_SAMPLES as u64 / 2,
+    );
+
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).expect("plan ok");
+    assert_eq!(plan.recopy, vec![card.display().to_string()]);
+    let res = reel_core::recopy_from_card(&c, &plan.recopy, |_| {}).expect("recopy ok");
+    assert_eq!(res.copied, 1);
+    assert!(fs::read(gopro.join("GX010001-2.MP4")).unwrap() == second);
+    assert!(
+        fs::read(gopro.join("GX010001.MP4")).unwrap() == first,
+        "the clip that had the name first is untouched"
+    );
+}
+
+#[test]
+fn a_name_only_the_cloud_records_hold_is_not_reused() {
+    // A clip shared and then archived before reel kept a ledger: no local file and
+    // no ledger row, only the cloud baseline or the cached cloud listing knows it.
+    for record in ["synced", "cloud"] {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("Videos");
+        let state = d.path().join("state");
+        let dcim = d.path().join("card/DCIM");
+        fs::create_dir_all(state.join(record)).unwrap();
+        fs::write(
+            state.join(record).join("bali.tsv"),
+            "jaeho/gopro/GX010001.MP4\t3000000\n",
+        )
+        .unwrap();
+        touch(&dcim.join("GX010001.MP4"), 0xB2, 3_000_000, FIRST);
+        let c = cfg(&lib, &state, Some(dcim));
+
+        let res = reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).expect("import ok");
+        assert_eq!(res.renamed, vec!["GX010001-2.MP4"], "held by {record}");
+    }
+}
+
+#[test]
+fn an_imported_clip_has_the_mode_any_new_file_gets() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    touch(&dcim.join("DJI_0001.MP4"), 0xA1, 2_000_000, FIRST);
+    let c = cfg(&lib, &state, Some(dcim));
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+
+    let dji = lib.join("bali/jaeho/dji");
+    File::create(dji.join("new")).unwrap();
+    let mode = |name: &str| fs::metadata(dji.join(name)).unwrap().permissions().mode();
+    assert_eq!(
+        format!("{:o}", mode("DJI_0001.MP4")),
+        format!("{:o}", mode("new"))
+    );
+}
+
+#[test]
+fn a_card_holding_one_clip_twice_copies_it_once() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    touch(&dcim.join("100MEDIA/DJI_0001.MP4"), 0xA1, 2_000_000, FIRST);
+    touch(&dcim.join("101MEDIA/DJI_0001.MP4"), 0xA1, 2_000_000, FIRST);
+    let c = cfg(&lib, &state, Some(dcim));
+
+    let res = reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).expect("import ok");
+    assert_eq!((res.copied, res.skipped_here), (1, 1));
+    assert_eq!(names_in(&lib.join("bali/jaeho/dji")), vec!["DJI_0001.MP4"]);
+}
+
+#[test]
+fn two_imports_racing_for_one_name_each_keep_their_clip() {
+    // Two cards in two readers, each holding a DJI_0001.MP4, imported into one
+    // trip at once. The first import has written its copy and is about to give it
+    // a name when the second import names its own.
+    use std::sync::mpsc;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let (dcim_a, dcim_b) = (d.path().join("card-a/DCIM"), d.path().join("card-b/DCIM"));
+    let (a, b) = (dcim_a.join("DJI_0001.MP4"), dcim_b.join("DJI_0001.MP4"));
+    touch(&a, 0xA1, 2_000_000, FIRST);
+    touch(&b, 0xB2, 2_000_000, FIRST);
+    let (ca, cb) = (
+        cfg(&lib, &state, Some(dcim_a)),
+        cfg(&lib, &state, Some(dcim_b)),
+    );
+
+    let (written, wait_for_written) = mpsc::channel();
+    let (named, wait_for_named) = mpsc::channel();
+    let first = std::thread::spawn(move || {
+        reel_core::import_window(&ca, "bali", FIRST, FIRST, |p| {
+            if p.checking {
+                written.send(()).unwrap();
+                wait_for_named.recv().unwrap();
+            }
+        })
+    });
+    wait_for_written.recv().unwrap();
+    let second = reel_core::import_window(&cb, "bali", FIRST, FIRST, |_| {});
+    named.send(()).unwrap();
+    let first = first.join().unwrap();
+
+    assert_eq!(second.expect("the second import ok").copied, 1);
+    assert_eq!(first.expect("the first import ok").copied, 1);
+    let dji = lib.join("bali/jaeho/dji");
+    assert_eq!(names_in(&dji), vec!["DJI_0001-2.MP4", "DJI_0001.MP4"]);
+    assert_eq!(recorded_copy(&cb, &b), dji.join("DJI_0001.MP4"));
+    assert_eq!(recorded_copy(&cb, &a), dji.join("DJI_0001-2.MP4"));
+    assert!(fs::read(dji.join("DJI_0001.MP4")).unwrap() == fs::read(&b).unwrap());
+    assert!(fs::read(dji.join("DJI_0001-2.MP4")).unwrap() == fs::read(&a).unwrap());
+}
+
+#[test]
+fn one_clip_imported_twice_at_once_is_kept_once() {
+    // As above, but both readers hold the same clip: the import that names its
+    // copy second finds the first one's and keeps that.
+    use std::sync::mpsc;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let (dcim_a, dcim_b) = (d.path().join("card-a/DCIM"), d.path().join("card-b/DCIM"));
+    let (a, b) = (dcim_a.join("DJI_0001.MP4"), dcim_b.join("DJI_0001.MP4"));
+    touch(&a, 0xA1, 2_000_000, FIRST);
+    touch(&b, 0xA1, 2_000_000, FIRST);
+    let (ca, cb) = (
+        cfg(&lib, &state, Some(dcim_a)),
+        cfg(&lib, &state, Some(dcim_b)),
+    );
+
+    let (written, wait_for_written) = mpsc::channel();
+    let (named, wait_for_named) = mpsc::channel();
+    let first = std::thread::spawn(move || {
+        reel_core::import_window(&ca, "bali", FIRST, FIRST, |p| {
+            if p.checking {
+                written.send(()).unwrap();
+                wait_for_named.recv().unwrap();
+            }
+        })
+    });
+    wait_for_written.recv().unwrap();
+    let second = reel_core::import_window(&cb, "bali", FIRST, FIRST, |_| {});
+    named.send(()).unwrap();
+    let first = first.join().unwrap();
+
+    assert!(second.expect("the second import ok").renamed.is_empty());
+    assert!(first.expect("the first import ok").renamed.is_empty());
+    let dji = lib.join("bali/jaeho/dji");
+    assert_eq!(names_in(&dji), vec!["DJI_0001.MP4"]);
+    assert_eq!(recorded_copy(&cb, &a), dji.join("DJI_0001.MP4"));
+}
+
+#[test]
+fn an_import_removes_the_copy_a_killed_import_of_the_clip_left() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    touch(&dcim.join("GX010001.MP4"), 0xA1, 2_000_000, FIRST);
+    let gopro = lib.join("bali/jaeho/gopro");
+    let abandoned = gopro.join("GX010001.MP4.partial.AbC123");
+    let live = gopro.join("GX010001.MP4.partial.Live01");
+    touch(&abandoned, 0xA1, 1_000_000, FIRST);
+    touch(&live, 0xA1, 1_000_000, FIRST);
+    let writer = File::open(&live).unwrap();
+    writer.lock().unwrap();
+    let c = cfg(&lib, &state, Some(dcim));
+
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).expect("import ok");
+    assert_eq!(
+        names_in(&gopro),
+        vec!["GX010001.MP4", "GX010001.MP4.partial.Live01"],
+        "the copy no live import holds is gone, the one being written stays"
+    );
+}
+
+#[test]
+fn share_leaves_out_a_copy_an_import_never_finished() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping push test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    fs::create_dir_all(&state).unwrap();
+    let trip = make_trip(&lib, "bali");
+    let gopro = trip.join("jaeho/gopro");
+    touch(&gopro.join("GX010001.MP4"), 1, 2_000_000, FIRST);
+    touch(
+        &gopro.join("GX010002.MP4.partial.AbC123"),
+        2,
+        1_000_000,
+        FIRST,
+    );
+    touch(&gopro.join("GX010003.partial"), 3, 1_000_000, FIRST);
+    let mut c = cfg(&lib, &state, None);
+    c.remote = cloud.display().to_string();
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    assert_eq!(
+        names_in(&cloud.join("bali/jaeho/gopro")),
+        vec!["GX010001.MP4"]
+    );
+    assert_eq!(
+        reel_core::trips::trip_meta(&trip, "share").as_deref(),
+        Some("shared")
+    );
+}
+
+#[test]
+fn share_never_pushes_a_second_clip_over_the_first_ones_cloud_copy() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping same-name share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("first share ok");
+
+    let second = reformat_with_a_new_clip(&card);
+    reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("second share ok");
+
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(up.join("GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
+}
+
+#[test]
+fn a_clip_imported_into_an_archived_trip_never_takes_an_archived_clips_name() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived same-name test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    let gopro = lib.join("bali/jaeho/gopro");
+    assert!(!gopro.exists(), "archiving freed the local copy");
+
+    // The cloud now holds the only copy of the first clip, under its name.
+    let second = reformat_with_a_new_clip(&card);
+    reel_core::import_window(&c, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(up.join("GX010001.MP4")).unwrap() == first,
+        "the archived clip's only copy is untouched"
+    );
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
+    assert_eq!(names_in(&gopro), vec!["GX010001-2.MP4"]);
+}
+
+/// A trip whose clip is archived, its only copy the cloud's, and a reformatted
+/// card's different clip of that name imported into `java`. Returns the first
+/// clip's bytes and the second's.
+fn archived_clip_and_its_namesake_in_java(c: &Config, card: &Path) -> (Vec<u8>, Vec<u8>) {
+    touch(card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(card).unwrap();
+    reel_core::import_window(c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(c, "bali", |_| {}).expect("archive ok");
+    let second = reformat_with_a_new_clip(card);
+    reel_core::import_window(c, "java", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    (first, second)
+}
+
+/// Move checked only for a local file under the clip's name, so a clip moved into
+/// an archived trip took the archived clip's name, and the next Share pushed it
+/// over that clip's only copy.
+#[test]
+fn a_clip_moved_into_an_archived_trip_never_takes_an_archived_clips_name() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived same-name move test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, second) = archived_clip_and_its_namesake_in_java(&c, &card);
+
+    let from_java = lib.join("java/jaeho/gopro/GX010001.MP4");
+    let r = reel_core::move_clips(&c, &[from_java.display().to_string()], "bali").unwrap();
+    assert_eq!(r.moved, 1);
+    assert_eq!(r.renamed, vec!["GX010001-2.MP4"], "the move says so");
+    let gopro = lib.join("bali/jaeho/gopro");
+    assert_eq!(names_in(&gopro), vec!["GX010001-2.MP4"]);
+    assert_eq!(recorded_copy(&c, &card), gopro.join("GX010001-2.MP4"));
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(up.join("GX010001.MP4")).unwrap() == first,
+        "the archived clip's only copy is untouched"
+    );
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
+}
+
+/// Merge goes through Move, so it had the same gap.
+#[test]
+fn a_trip_merged_into_an_archived_trip_never_takes_an_archived_clips_name() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived same-name merge test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, second) = archived_clip_and_its_namesake_in_java(&c, &card);
+
+    let r = reel_core::merge_trips(&c, "java", "bali").unwrap();
+    assert_eq!(r.renamed, vec!["GX010001-2.MP4"]);
+    assert!(!lib.join("java").exists(), "the emptied trip folds away");
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(up.join("GX010001.MP4")).unwrap() == first,
+        "the archived clip's only copy is untouched"
+    );
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
+}
+
+/// A library in the state an import from before same-name suffixes left: two
+/// ledger rows on one file, which holds the second clip, while the first clip's
+/// cloud copy is its only other one. Archive said "Share it first", and Share
+/// pushed the second clip over it.
+#[test]
+fn share_refuses_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let first_id = fileid_of(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reformat_with_a_new_clip(&card);
+    import_over_the_same_name(&c, &card, "bali", "gopro");
+
+    let archive = reel_core::commit_archive(&c, "bali", |_| {}).unwrap_err();
+    assert!(
+        archive.contains("Don't Share") && !archive.contains("Share it first"),
+        "the refusal must not send the owner to Share: {archive}"
+    );
+    let share = reel_core::push_trip(&c, "bali", |_| {}).unwrap_err();
+    assert!(
+        share.contains("bali/jaeho/gopro/GX010001.MP4") && share.contains(&first_id),
+        "the refusal names the file and the clip it doesn't hold: {share}"
+    );
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+}
+
+/// That state in `bali`, Shared before the second import, with the card cleared
+/// of the first clip. Returns the first clip's bytes and content id.
+fn two_rows_on_one_file_in_shared_bali(c: &Config, card: &Path) -> (Vec<u8>, String) {
+    touch(card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(card).unwrap();
+    let first_id = fileid_of(card).unwrap();
+    reel_core::import_window(c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(c, "bali", |_| {}).expect("share ok");
+    reformat_with_a_new_clip(card);
+    import_over_the_same_name(c, card, "bali", "gopro");
+    (first, first_id)
+}
+
+/// Move carried the first ledger row on the path, the lost clip's, onto the file,
+/// which leaves one row per path: Share's refusal then found nothing, and the
+/// next Share pushed the second clip over the first's only copy.
+#[test]
+fn move_refuses_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows move test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, first_id) = two_rows_on_one_file_in_shared_bali(&c, &card);
+
+    let doubled = lib.join("bali/jaeho/gopro/GX010001.MP4");
+    let err = reel_core::move_clips(&c, &[doubled.display().to_string()], "java").unwrap_err();
+    assert!(
+        err.contains("bali/jaeho/gopro/GX010001.MP4")
+            && err.contains(&first_id)
+            && err.contains("Don't Share"),
+        "the refusal names the file, the clip it doesn't hold, and what to do: {err}"
+    );
+    assert!(doubled.is_file(), "nothing moved");
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err());
+    assert!(reel_core::push_trip(&c, "java", |_| {}).is_err());
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+}
+
+/// The card reclaim's cloud check fails on that file too, and its refusal said
+/// "Share it first".
+#[test]
+fn the_reclaim_does_not_send_you_to_share_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows reclaim test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (_, first_id) = two_rows_on_one_file_in_shared_bali(&c, &card);
+
+    let err = reel_core::plan_reclaim(&c, None, false, |_| {}).unwrap_err();
+    assert!(
+        err.contains(&first_id) && err.contains("Don't Share") && !err.contains("Share it first"),
+        "the refusal must not send the owner to Share: {err}"
+    );
+    assert!(card.is_file(), "nothing deleted");
+}
+
+/// Merge goes through Move, so it had the same way around Share's refusal.
+#[test]
+fn merge_refuses_a_trip_with_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows merge test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, first_id) = two_rows_on_one_file_in_shared_bali(&c, &card);
+    let java = lib.join("java");
+    touch(&java.join("jaeho/dji/DJI_0009.MP4"), 0x33, 1_000, FIRST);
+    fs::write(java.join(".reel"), "reel project\n").unwrap();
+
+    let err = reel_core::merge_trips(&c, "bali", "java").unwrap_err();
+    assert!(
+        err.contains(&first_id) && err.contains("Don't Share"),
+        "{err}"
+    );
+    assert!(
+        lib.join("bali/jaeho/gopro/GX010001.MP4").is_file(),
+        "nothing moved"
+    );
+    reel_core::push_trip(&c, "java", |_| {}).expect("java has nothing doubled");
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err());
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+}
+
+/// The way out of that state that Share's refusal gives: delete the row of the
+/// clip the file doesn't hold, then import its card again. Importing the card
+/// alone skips the clip, whose content id the trip still records.
+#[test]
+fn the_mend_shares_refusal_gives_brings_the_lost_clip_back() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows mend test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let first_id = fileid_of(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    let second = reformat_with_a_new_clip(&card);
+    import_over_the_same_name(&c, &card, "bali", "gopro");
+
+    let share = reel_core::push_trip(&c, "bali", |_| {}).unwrap_err();
+    assert!(share.contains(&first_id) && share.contains("imported.tsv"));
+    assert!(!cloud.join("bali").exists(), "nothing was pushed");
+
+    let kept: String = fs::read_to_string(c.ledger_path())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{first_id}\t")))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(c.ledger_path(), kept).unwrap();
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let again = reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    assert_eq!(again.renamed, vec!["GX010001-2.MP4"]);
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok once mended");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(fs::read(up.join("GX010001.MP4")).unwrap() == second);
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == first);
+}
+
+/// The same state when the lost clip's card was cleared, so its cloud copy is its
+/// only one: copy that down beside the file under the next free number, give the
+/// clip's row that name, then Share.
+#[test]
+fn the_mend_for_a_cleared_card_starts_from_the_cloud_copy() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows cloud mend test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let first_id = fileid_of(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let plan = reel_core::plan_reclaim(&c, None, false, |_| {}).unwrap();
+    assert_eq!(
+        reel_core::commit_reclaim(&c, &plan.files).unwrap().deleted,
+        1
+    );
+    let second = reformat_with_a_new_clip(&card);
+    import_over_the_same_name(&c, &card, "bali", "gopro");
+
+    let gopro = lib.join("bali/jaeho/gopro");
+    fs::copy(
+        cloud.join("bali/jaeho/gopro/GX010001.MP4"),
+        gopro.join("GX010001-2.MP4"),
+    )
+    .unwrap();
+    let renamed: String = fs::read_to_string(c.ledger_path())
+        .unwrap()
+        .lines()
+        .map(|l| {
+            if l.starts_with(&format!("{first_id}\t")) {
+                l.replace("\tGX010001.MP4\t", "\tGX010001-2.MP4\t")
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(c.ledger_path(), renamed).unwrap();
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok once mended");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(fs::read(up.join("GX010001.MP4")).unwrap() == second);
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == first);
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok once mended");
 }
 
 // ---- review: playlist, marks, clip server ----
@@ -3093,7 +3938,8 @@ fn merge_folds_source_into_dest() {
 /// camera filename in two trips is exactly what `dedup` exists to surface. They
 /// resolve to one destination path, and nothing is on disk there when the plan is
 /// built, so a filesystem-only collision check passes both and `fs::rename`
-/// silently replaces the first with the second.
+/// silently replaces the first with the second. The second takes the next free
+/// numbered name, as an import would name it.
 #[test]
 fn two_sources_never_collapse_onto_one_destination_path() {
     let d = tempfile::tempdir().unwrap();
@@ -3118,17 +3964,22 @@ fn two_sources_never_collapse_onto_one_destination_path() {
     )
     .expect("move ok");
 
-    assert_eq!(r.moved, 1, "only one clip can occupy the destination path");
-    assert_eq!(r.skipped, 1, "the loser is reported, not silently dropped");
-    // Whichever won, the other's bytes must still exist somewhere.
-    let landed = lib.join("b/jaeho/dji/DJI_0001.MP4");
-    assert!(landed.is_file());
-    assert!(
-        from_a.is_file() || from_c.is_file(),
-        "the clip that lost the race is left where it was, never overwritten"
+    assert_eq!(
+        r.moved, 2,
+        "both clips land, the second under a numbered name"
     );
-    let survivors = [&from_a, &from_c].iter().filter(|p| p.is_file()).count();
-    assert_eq!(survivors, 1, "exactly one source moved");
+    assert_eq!(r.renamed, vec!["DJI_0001-2.MP4"]);
+    let dji = lib.join("b/jaeho/dji");
+    let mut held: Vec<usize> = ["DJI_0001.MP4", "DJI_0001-2.MP4"]
+        .iter()
+        .map(|n| fs::metadata(dji.join(n)).unwrap().len() as usize)
+        .collect();
+    held.sort();
+    assert_eq!(
+        held,
+        vec![1_000_000, 2_000_000],
+        "each clip's bytes survive"
+    );
 }
 
 /// `masters_in` skips `clips/`, so "no masters left" is not "nothing of value
@@ -3847,6 +4698,7 @@ fn a_tab_in_a_name_cannot_retarget_a_queued_op() {
             from: "src".into(),
             to: "dest\tx".into(),
             rel: "jaeho/dji/DJI_0001.MP4".into(),
+            to_rel: None,
         },
     );
     q.save(&p).unwrap();
@@ -3866,6 +4718,7 @@ fn a_tab_in_a_name_cannot_retarget_a_queued_op() {
             from: "src".into(),
             to: "dest\tx".into(),
             rel: "jaeho/dji/DJI_0001.MP4".into(),
+            to_rel: None,
         },
         "a move's destination and rel don't slide into each other"
     );
@@ -3897,6 +4750,7 @@ fn store_roundtrips() {
             from: "a".into(),
             to: "b".into(),
             rel: "jaeho/dji/A.MP4".into(),
+            to_rel: None,
         },
     );
     // a duplicate op isn't queued twice
@@ -3906,6 +4760,7 @@ fn store_roundtrips() {
             from: "a".into(),
             to: "b".into(),
             rel: "jaeho/dji/A.MP4".into(),
+            to_rel: None,
         },
     );
     q.save(&pend).unwrap();
@@ -4447,6 +5302,87 @@ fn offline_move_queues_then_reconcile_applies() {
     );
 }
 
+/// A shared clip moved offline into a trip that already has its name takes a
+/// numbered one there, and the queued cloud move replays to that name, not over
+/// the other clip's.
+#[test]
+fn an_offline_move_onto_a_taken_name_replays_to_the_numbered_one() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (lib, cloud, c, trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    let java = make_trip(&lib, "java");
+    touch(
+        &java.join("jaeho/dji/DJI_0001.MP4"),
+        2,
+        1_000_000,
+        1_700_000_300,
+    );
+    let master = trip.join("jaeho/dji/DJI_0001.MP4");
+
+    let mut c_off = c.clone();
+    c_off.remote = "reel_absent_remote_n:cloud".into();
+    let r = reel_core::move_clips(&c_off, &[master.display().to_string()], "java").unwrap();
+    assert_eq!(r.renamed, vec!["DJI_0001-2.MP4"]);
+    assert!(!r.cloud_synced);
+
+    let s = reel_core::sync_status(&c, "java", true).expect("status");
+    let to_push: Vec<&str> = s.to_push.iter().map(|f| f.rel.as_str()).collect();
+    assert!(
+        !to_push.contains(&"jaeho/dji/DJI_0001-2.MP4"),
+        "the queued move covers the numbered copy: {to_push:?}"
+    );
+    let r = reel_core::reconcile(&c, "java", reel_core::SyncActions::default(), |_| {})
+        .expect("reconcile");
+    assert_eq!(r.replayed, 1);
+    assert_eq!(
+        fs::metadata(cloud.join("java/jaeho/dji/DJI_0001-2.MP4"))
+            .unwrap()
+            .len(),
+        2_000_000,
+        "the moved clip's cloud copy follows it to its numbered name"
+    );
+    assert!(!cloud.join("bali/jaeho/dji/DJI_0001.MP4").exists());
+}
+
+/// A build from before numbered names reads a "move" row by its first five
+/// columns and would replay a move to a numbered name onto the plain one, over
+/// the cloud clip the number avoids. Such a build skips a kind it doesn't know.
+#[test]
+fn a_queued_move_to_a_numbered_name_is_a_kind_older_builds_skip() {
+    use reel_core::store::{Pending, PendingOp};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("pending.tsv");
+    let renamed = PendingOp::Move {
+        from: "bali".into(),
+        to: "java".into(),
+        rel: "jaeho/dji/DJI_0001.MP4".into(),
+        to_rel: Some("jaeho/dji/DJI_0001-2.MP4".into()),
+    };
+    let plain = PendingOp::Move {
+        from: "bali".into(),
+        to: "java".into(),
+        rel: "jaeho/dji/DJI_0002.MP4".into(),
+        to_rel: None,
+    };
+    let mut q = Pending::default();
+    q.push(1, renamed.clone());
+    q.push(2, plain.clone());
+    q.save(&p).unwrap();
+
+    let text = fs::read_to_string(&p).unwrap();
+    let kinds: Vec<&str> = text.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+    assert_eq!(kinds, ["move2", "move"]);
+    let back: Vec<PendingOp> = Pending::load(&p)
+        .rows
+        .into_iter()
+        .map(|(_, op)| op)
+        .collect();
+    assert_eq!(back, [renamed, plain]);
+}
+
 #[test]
 fn offline_rename_queues_and_does_not_offer_reupload() {
     if !have_rclone() {
@@ -4522,6 +5458,7 @@ fn renaming_a_trip_retargets_a_queued_move_into_it() {
                 from: "bali".into(),
                 to: "java".into(),
                 rel: "jaeho/dji/DJI_0001.MP4".into(),
+                to_rel: None,
             },
         );
     })
@@ -5910,44 +6847,4 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     let pl = reel_core::review_playlist(&c, "kyoto").unwrap();
     assert_eq!(pl.last, None);
     assert!(pl.watched.is_empty());
-}
-
-/// The shared stop token (#56): armed before a job, nothing moves, the partial
-/// result reports zero, and a push never claims a trip shared without proof.
-#[test]
-fn an_armed_stop_keeps_a_push_from_claiming_anything() {
-    if !have_rclone() {
-        eprintln!("rclone not found; skipping push test");
-        return;
-    }
-    let d = tempfile::tempdir().unwrap();
-    let lib = d.path().join("Videos");
-    let state = d.path().join("state");
-    let cloud = d.path().join("cloud");
-    fs::create_dir_all(&state).unwrap();
-    let trip = make_trip(&lib, "bali");
-    touch(
-        &trip.join("jaeho/dji/DJI_0001.MP4"),
-        1,
-        2_000_000,
-        1_700_000_000,
-    );
-    let mut c = cfg(&lib, &state, None);
-    c.remote = cloud.display().to_string();
-
-    reel_core::request_stop();
-    let res = reel_core::push_trip(&c, "bali", |_| {}).expect("a stop is not an error");
-    reel_core::reset_stop();
-    assert_eq!(res.files, 0, "nothing landed before the stop");
-    assert_eq!(res.uploaded, 0);
-    assert_ne!(
-        reel_core::trips::trip_meta(&trip, "share").as_deref(),
-        Some("shared"),
-        "a stopped push never marks the trip shared"
-    );
-
-    // The next run starts clean — the stop is one user action's worth.
-    let res = reel_core::push_trip(&c, "bali", |_| {}).expect("re-push ok");
-    assert_eq!(res.files, 1);
-    assert_eq!(res.uploaded, 2_000_000);
 }

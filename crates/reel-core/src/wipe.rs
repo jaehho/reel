@@ -20,7 +20,7 @@
 use crate::cards::{card_panoramas, card_roots, RawPano};
 use crate::config::Config;
 use crate::durable::hash_file;
-use crate::import::copy_clip;
+use crate::import::{copy_clip, Publish};
 use crate::ledger::{Ledger, LedgerRow};
 use crate::media::{fileid_of, is_photo, masters_under};
 use crate::model::{
@@ -131,9 +131,15 @@ fn verify_in_cloud(
     let _ = fs::remove_file(&list);
     match ok {
         Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
-            "'{trip}' isn't fully in the cloud — Share it first; nothing deleted"
-        )),
+        // As in Archive: Share is the step that loses a clip when two ledger rows
+        // record one file, so the refusal must not send the owner there.
+        Ok(false) => Err(match crate::push::doubled_paths(cfg, trip) {
+            Some(doubled) => format!(
+                "'{trip}' isn't fully in the cloud, and Share would replace a clip there: {doubled}. {}; nothing deleted",
+                crate::push::doubled_paths_advice(cfg, trip)
+            ),
+            None => format!("'{trip}' isn't fully in the cloud — Share it first; nothing deleted"),
+        }),
         Err(e) => Err(e),
     }
 }
@@ -376,18 +382,25 @@ pub fn recopy_from_card(
     let mut bytes = 0u64;
     for (i, (card, local, proof, size)) in jobs.iter().enumerate() {
         let file = base_of(card);
-        let res = copy_clip(card, local, &cfg.lib, Some(proof), |done, checking| {
-            on(ImportProgress {
-                file: file.clone(),
-                file_index: i + 1,
-                file_count: count,
-                bytes_done: done,
-                bytes_total: *size,
-                copied_bytes: bytes + done,
-                total_bytes: total,
-                checking,
-            })
-        });
+        let res = copy_clip(
+            card,
+            local,
+            &cfg.lib,
+            Some(proof),
+            Publish::Over,
+            |done, checking| {
+                on(ImportProgress {
+                    file: file.clone(),
+                    file_index: i + 1,
+                    file_count: count,
+                    bytes_done: done,
+                    bytes_total: *size,
+                    copied_bytes: bytes + done,
+                    total_bytes: total,
+                    checking,
+                })
+            },
+        );
         match res {
             Ok(_) => {
                 copied += 1;

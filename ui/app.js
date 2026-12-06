@@ -1325,6 +1325,16 @@ function openImport(sessions) {
   impName.select();
 }
 
+// An import, Move or merge saves a clip whose name the trip already holds under
+// the next free numbered name, and its summary says so.
+function renamedNote(renamed) {
+  return renamed.length === 1
+    ? ` · saved as ${renamed[0]}, its name was taken`
+    : renamed.length
+      ? ` · ${renamed.length} saved under numbered names, theirs were taken`
+      : "";
+}
+
 function importSummary(r) {
   const bits = [];
   const vids = r.copied - r.photos;
@@ -1332,7 +1342,7 @@ function importSummary(r) {
   if (r.photos) bits.push(plural(r.photos, "photo"));
   if (bits.length) {
     const extra = r.skippedOther ? ` · ${r.skippedOther} left for other trips` : "";
-    return `Imported ${bits.join(" + ")} · ${fmtBytes(r.bytes)} into ${r.trip}${extra}`;
+    return `Imported ${bits.join(" + ")} · ${fmtBytes(r.bytes)} into ${r.trip}${extra}${renamedNote(r.renamed)}`;
   }
   if (r.skippedHere) return `Already in ${r.trip} — nothing new to import.`;
   if (r.skippedOther) return "Those clips belong to other trips — nothing imported.";
@@ -1385,7 +1395,7 @@ async function runImport() {
   try {
     // One name, every session in the batch (#54): the copy runs session by
     // session into the same trip, and the result is summed for one summary.
-    const sum = { trip: name, copied: 0, bytes: 0, skippedHere: 0, skippedOther: 0, photos: 0 };
+    const sum = { trip: name, copied: 0, bytes: 0, skippedHere: 0, skippedOther: 0, photos: 0, renamed: [] };
     for (let i = 0; i < impSessions.length; i++) {
       const s = impSessions[i];
       if (impSessions.length > 1) impGo.textContent = `Importing ${i + 1} / ${impSessions.length}…`;
@@ -1400,6 +1410,7 @@ async function runImport() {
       sum.photos += res.photos;
       sum.skippedHere += res.skippedHere;
       sum.skippedOther += res.skippedOther;
+      sum.renamed.push(...res.renamed);
     }
     importing = false;
     lastImportTrip = name;
@@ -4066,7 +4077,9 @@ async function mergeTripInto(t) {
   if (!dst) return;
   try {
     const r = await invoke("merge_trips", { src: t.name, dst });
-    toast(`Moved ${plural(r.moved, "clip")} into ${dst}${r.skipped ? ` · ${r.skipped} already there` : ""}`);
+    toast(
+      `Moved ${plural(r.moved, "clip")} into ${dst}${r.skipped ? ` · ${r.skipped} already there` : ""}${renamedNote(r.renamed)}`
+    );
     await load();
   } catch (e) {
     toast(String(e), { kind: "error" });
@@ -4149,7 +4162,7 @@ async function moveCurrentClip() {
     await flushMarks();
     const r = await invoke("move_clips", { masters: [c.master], dest });
     if (r.moved > 0) {
-      toast(`Moved ${c.name} → ${dest}${r.cloudSynced ? "" : " · re-share needed"}`);
+      toast(`Moved ${c.name} → ${dest}${renamedNote(r.renamed)}${r.cloudSynced ? "" : " · re-share needed"}`);
       dropClipFromPlayer(c);
     } else toast(r.skipped ? `Already in ${dest}` : "Nothing moved.");
   } catch (e) {
@@ -4567,9 +4580,9 @@ async function orgMoveMasters(masters, dest) {
   try {
     const r = await invoke("move_clips", { masters, dest });
     toast(
-      `Moved ${plural(r.moved, "clip")} → ${dest}${r.skipped ? ` · ${r.skipped} already there` : ""}${
-        r.cloudSynced ? "" : " · re-share needed"
-      }`
+      `Moved ${plural(r.moved, "clip")} → ${dest}${r.skipped ? ` · ${r.skipped} already there` : ""}${renamedNote(
+        r.renamed
+      )}${r.cloudSynced ? "" : " · re-share needed"}`
     );
     await refreshOrg();
   } catch (e) {
