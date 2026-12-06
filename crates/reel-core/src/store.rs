@@ -252,8 +252,6 @@ pub enum PendingOp {
 }
 
 impl PendingOp {
-    /// The trip this op is "about" for panel grouping (the destination for a
-    /// move, since that's the trip the user is looking at).
     /// Where a move puts the clip in its destination trip.
     pub fn dest_rel(&self) -> Option<&str> {
         match self {
@@ -262,6 +260,8 @@ impl PendingOp {
         }
     }
 
+    /// The trip this op is "about" for panel grouping (the destination for a
+    /// move, since that's the trip the user is looking at).
     pub fn trip(&self) -> &str {
         match self {
             PendingOp::Move { to, .. } => to,
@@ -271,8 +271,9 @@ impl PendingOp {
     }
 }
 
-/// The owed-op queue. Rows are `when\tkind\ta\tb\tc`; extra columns are unused
-/// per kind. Order is preserved so a move then a rename replay in sequence.
+/// The owed-op queue. Rows are `when\tkind\ta\tb\tc` (`move2` adds a `d`); extra
+/// columns are unused per kind. Order is preserved so a move then a rename replay
+/// in sequence.
 #[derive(Default)]
 pub struct Pending {
     pub rows: Vec<(i64, PendingOp)>,
@@ -296,7 +297,13 @@ impl Pending {
                         from: tsv_unescape(f[2]),
                         to: tsv_unescape(f[3]),
                         rel: tsv_unescape(f[4]),
-                        to_rel: f.get(5).filter(|r| !r.is_empty()).map(|r| tsv_unescape(r)),
+                        to_rel: None,
+                    },
+                    "move2" if f.len() >= 6 => PendingOp::Move {
+                        from: tsv_unescape(f[2]),
+                        to: tsv_unescape(f[3]),
+                        rel: tsv_unescape(f[4]),
+                        to_rel: Some(tsv_unescape(f[5])),
                     },
                     "rename" if f.len() >= 4 => PendingOp::Rename {
                         old: tsv_unescape(f[2]),
@@ -324,13 +331,28 @@ impl Pending {
                     from,
                     to,
                     rel,
-                    to_rel,
+                    to_rel: None,
                 } => format!(
-                    "{when}\tmove\t{}\t{}\t{}\t{}",
+                    "{when}\tmove\t{}\t{}\t{}",
+                    tsv_escape(from),
+                    tsv_escape(to),
+                    tsv_escape(rel)
+                ),
+                // A kind of its own, not a sixth column on "move": a build from
+                // before numbered names skips a kind it doesn't know, but reads a
+                // "move" row by its first five columns and would replay this one
+                // onto the plain name, over the cloud clip the number avoids.
+                PendingOp::Move {
+                    from,
+                    to,
+                    rel,
+                    to_rel: Some(to_rel),
+                } => format!(
+                    "{when}\tmove2\t{}\t{}\t{}\t{}",
                     tsv_escape(from),
                     tsv_escape(to),
                     tsv_escape(rel),
-                    to_rel.as_deref().map(tsv_escape).unwrap_or_default()
+                    tsv_escape(to_rel)
                 ),
                 PendingOp::Rename { old, new } => {
                     format!("{when}\trename\t{}\t{}\t", tsv_escape(old), tsv_escape(new))

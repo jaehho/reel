@@ -5320,6 +5320,42 @@ fn an_offline_move_onto_a_taken_name_replays_to_the_numbered_one() {
     assert!(!cloud.join("bali/jaeho/dji/DJI_0001.MP4").exists());
 }
 
+/// A build from before numbered names reads a "move" row by its first five
+/// columns and would replay a move to a numbered name onto the plain one, over
+/// the cloud clip the number avoids. Such a build skips a kind it doesn't know.
+#[test]
+fn a_queued_move_to_a_numbered_name_is_a_kind_older_builds_skip() {
+    use reel_core::store::{Pending, PendingOp};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("pending.tsv");
+    let renamed = PendingOp::Move {
+        from: "bali".into(),
+        to: "java".into(),
+        rel: "jaeho/dji/DJI_0001.MP4".into(),
+        to_rel: Some("jaeho/dji/DJI_0001-2.MP4".into()),
+    };
+    let plain = PendingOp::Move {
+        from: "bali".into(),
+        to: "java".into(),
+        rel: "jaeho/dji/DJI_0002.MP4".into(),
+        to_rel: None,
+    };
+    let mut q = Pending::default();
+    q.push(1, renamed.clone());
+    q.push(2, plain.clone());
+    q.save(&p).unwrap();
+
+    let text = fs::read_to_string(&p).unwrap();
+    let kinds: Vec<&str> = text.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+    assert_eq!(kinds, ["move2", "move"]);
+    let back: Vec<PendingOp> = Pending::load(&p)
+        .rows
+        .into_iter()
+        .map(|(_, op)| op)
+        .collect();
+    assert_eq!(back, [renamed, plain]);
+}
+
 #[test]
 fn offline_rename_queues_and_does_not_offer_reupload() {
     if !have_rclone() {
