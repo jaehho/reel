@@ -2384,7 +2384,10 @@ fn the_mend_for_a_cleared_card_starts_from_the_cloud_copy() {
     reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
     reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
     let plan = reel_core::plan_reclaim(&c, None, false, |_| {}).unwrap();
-    assert_eq!(reel_core::commit_reclaim(&c, &plan.files).unwrap().deleted, 1);
+    assert_eq!(
+        reel_core::commit_reclaim(&c, &plan.files).unwrap().deleted,
+        1
+    );
     let second = reformat_with_a_new_clip(&card);
     import_over_the_same_name(&c, &card, "bali", "gopro");
 
@@ -3846,7 +3849,10 @@ fn two_sources_never_collapse_onto_one_destination_path() {
     )
     .expect("move ok");
 
-    assert_eq!(r.moved, 2, "both clips land, the second under a numbered name");
+    assert_eq!(
+        r.moved, 2,
+        "both clips land, the second under a numbered name"
+    );
     assert_eq!(r.renamed, vec!["DJI_0001-2.MP4"]);
     let dji = lib.join("b/jaeho/dji");
     let mut held: Vec<usize> = ["DJI_0001.MP4", "DJI_0001-2.MP4"]
@@ -3854,7 +3860,11 @@ fn two_sources_never_collapse_onto_one_destination_path() {
         .map(|n| fs::metadata(dji.join(n)).unwrap().len() as usize)
         .collect();
     held.sort();
-    assert_eq!(held, vec![1_000_000, 2_000_000], "each clip's bytes survive");
+    assert_eq!(
+        held,
+        vec![1_000_000, 2_000_000],
+        "each clip's bytes survive"
+    );
 }
 
 /// `masters_in` skips `clips/`, so "no masters left" is not "nothing of value

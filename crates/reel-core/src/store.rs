@@ -296,10 +296,7 @@ impl Pending {
                         from: tsv_unescape(f[2]),
                         to: tsv_unescape(f[3]),
                         rel: tsv_unescape(f[4]),
-                        to_rel: f
-                            .get(5)
-                            .filter(|r| !r.is_empty())
-                            .map(|r| tsv_unescape(r)),
+                        to_rel: f.get(5).filter(|r| !r.is_empty()).map(|r| tsv_unescape(r)),
                     },
                     "rename" if f.len() >= 4 => PendingOp::Rename {
                         old: tsv_unescape(f[2]),
