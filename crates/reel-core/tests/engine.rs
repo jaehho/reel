@@ -2271,6 +2271,95 @@ fn a_trip_merged_into_an_archived_trip_never_takes_an_archived_clips_name() {
     assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
 }
 
+/// A library in the state an import from before same-name suffixes left: two
+/// ledger rows on one file, which holds the second clip, while the first clip's
+/// cloud copy is its only other one. Archive said "Share it first", and Share
+/// pushed the second clip over it.
+#[test]
+fn share_refuses_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let first_id = fileid_of(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reformat_with_a_new_clip(&card);
+    import_over_the_same_name(&c, &card, "bali", "gopro");
+
+    let archive = reel_core::commit_archive(&c, "bali", |_| {}).unwrap_err();
+    assert!(
+        archive.contains("Don't Share") && !archive.contains("Share it first"),
+        "the refusal must not send the owner to Share: {archive}"
+    );
+    let share = reel_core::push_trip(&c, "bali", |_| {}).unwrap_err();
+    assert!(
+        share.contains("bali/jaeho/gopro/GX010001.MP4") && share.contains(&first_id),
+        "the refusal names the file and the clip it doesn't hold: {share}"
+    );
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+}
+
+/// The way out of that state that Share's refusal gives: delete the row of the
+/// clip the file doesn't hold, then import its card again. Importing the card
+/// alone skips the clip, whose content id the trip still records.
+#[test]
+fn the_mend_shares_refusal_gives_brings_the_lost_clip_back() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows mend test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let first_id = fileid_of(&card).unwrap();
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    let second = reformat_with_a_new_clip(&card);
+    import_over_the_same_name(&c, &card, "bali", "gopro");
+
+    let share = reel_core::push_trip(&c, "bali", |_| {}).unwrap_err();
+    assert!(share.contains(&first_id) && share.contains("imported.tsv"));
+    assert!(!cloud.join("bali").exists(), "nothing was pushed");
+
+    let kept: String = fs::read_to_string(c.ledger_path())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{first_id}\t")))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(c.ledger_path(), kept).unwrap();
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let again = reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    assert_eq!(again.renamed, vec!["GX010001-2.MP4"]);
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok once mended");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(fs::read(up.join("GX010001.MP4")).unwrap() == second);
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == first);
+}
+
 // ---- review: playlist, marks, clip server ----
 
 fn make_trip(lib: &Path, name: &str) -> PathBuf {

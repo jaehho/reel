@@ -181,6 +181,14 @@ fn verified_raw_dirs(
         }
     }
     if !any_backed {
+        // "Share it first" is the step that loses a clip when two ledger rows
+        // record one file: the push replaces the other clip's only (cloud) copy.
+        if let Some(doubled) = crate::push::doubled_paths(cfg, trip) {
+            return Err(format!(
+                "not all of '{trip}' is in the cloud, and Share would replace a clip there: {doubled}. {}; nothing freed",
+                crate::push::doubled_paths_advice(cfg, trip)
+            ));
+        }
         return Err(format!(
             "not all of '{trip}' is in the cloud — Share it first; nothing freed"
         ));

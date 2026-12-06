@@ -10,11 +10,14 @@
 //! never be claimed without proof.
 
 use crate::config::Config;
-use crate::media::masters_in;
+use crate::ledger::{Ledger, LedgerRow};
+use crate::media::{fileid_of, masters_in};
 use crate::model::{PushPhase, PushProgress, PushResult};
+use crate::organize::row_rel;
 use crate::rclone;
 use crate::store::FileSet;
 use crate::trips::set_trip_meta;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -41,6 +44,58 @@ fn cloud_args(lead: &[&str], src: &Path, dest: &str) -> Vec<OsString> {
     a
 }
 
+/// Your library files in `trip` that two or more ledger rows record, each named
+/// with the content ids of the rows whose clip the file does not hold. An import
+/// from before the same-name rule, or a Move from before it, could leave this:
+/// the file is one clip, and the others' remaining copies may be the cloud's under
+/// that same name, which a Share would replace with the file. `None` when every
+/// file is one clip's.
+pub(crate) fn doubled_paths(cfg: &Config, trip: &str) -> Option<String> {
+    let ledger = Ledger::load(&cfg.ledger_path());
+    let dir = cfg.lib.join(trip);
+    let mut by_rel: BTreeMap<String, Vec<&LedgerRow>> = BTreeMap::new();
+    for r in ledger
+        .rows
+        .iter()
+        .filter(|r| r.trip == trip && r.person == cfg.user)
+    {
+        by_rel
+            .entry(row_rel(&r.person, &r.camera, &r.base))
+            .or_default()
+            .push(r);
+    }
+    let found: Vec<String> = by_rel
+        .iter()
+        .filter(|(rel, rows)| rows.len() > 1 && dir.join(rel).is_file())
+        .map(|(rel, rows)| {
+            let holds = fileid_of(&dir.join(rel)).ok();
+            let others: Vec<&str> = rows
+                .iter()
+                .filter(|r| Some(&r.id) != holds.as_ref())
+                .map(|r| r.id.as_str())
+                .collect();
+            format!(
+                "{trip}/{rel} is recorded for {} clips but holds one (the row{} it doesn't hold: content id {})",
+                rows.len(),
+                if others.len() == 1 { "" } else { "s" },
+                others.join(", ")
+            )
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.join("; "))
+}
+
+/// What to do about [`doubled_paths`], for Share's and Archive's refusals.
+pub(crate) fn doubled_paths_advice(cfg: &Config, trip: &str) -> String {
+    format!(
+        "Don't Share or Archive '{trip}' until it is mended: delete each named row from {}, \
+         then import that clip's card again, and the clip lands under a numbered name. \
+         If its card was cleared, the cloud's copy under that name is its only one: \
+         leave the trip unshared and see the README",
+        cfg.ledger_path().display()
+    )
+}
+
 /// Upload your masters in `trip` to `<remote>/<trip>/<you>`, verify them, and on
 /// success mark the trip shared. `on` streams progress for both legs. Errors
 /// leave the trip *not* marked shared — local copies are never touched, so a
@@ -61,6 +116,12 @@ pub fn push_trip(
     let mine = masters_in(&src);
     if mine.is_empty() {
         return Err(format!("nothing of yours to share in '{trip}'"));
+    }
+    if let Some(doubled) = doubled_paths(cfg, trip) {
+        return Err(format!(
+            "Share stopped before it could push one clip over another's cloud copy: {doubled}. {}",
+            doubled_paths_advice(cfg, trip)
+        ));
     }
     rclone::remote_ok(&cfg.remote)?;
     let me = cfg.user_scope()?;
