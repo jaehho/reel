@@ -2190,6 +2190,87 @@ fn a_clip_imported_into_an_archived_trip_never_takes_an_archived_clips_name() {
     assert_eq!(names_in(&gopro), vec!["GX010001-2.MP4"]);
 }
 
+/// A trip whose clip is archived, its only copy the cloud's, and a reformatted
+/// card's different clip of that name imported into `java`. Returns the first
+/// clip's bytes and the second's.
+fn archived_clip_and_its_namesake_in_java(c: &Config, card: &Path) -> (Vec<u8>, Vec<u8>) {
+    touch(card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(card).unwrap();
+    reel_core::import_window(c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(c, "bali", |_| {}).expect("archive ok");
+    let second = reformat_with_a_new_clip(card);
+    reel_core::import_window(c, "java", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    (first, second)
+}
+
+/// Move checked only for a local file under the clip's name, so a clip moved into
+/// an archived trip took the archived clip's name, and the next Share pushed it
+/// over that clip's only copy.
+#[test]
+fn a_clip_moved_into_an_archived_trip_never_takes_an_archived_clips_name() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived same-name move test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, second) = archived_clip_and_its_namesake_in_java(&c, &card);
+
+    let from_java = lib.join("java/jaeho/gopro/GX010001.MP4");
+    let r = reel_core::move_clips(&c, &[from_java.display().to_string()], "bali").unwrap();
+    assert_eq!(r.moved, 1);
+    assert_eq!(r.renamed, vec!["GX010001-2.MP4"], "the move says so");
+    let gopro = lib.join("bali/jaeho/gopro");
+    assert_eq!(names_in(&gopro), vec!["GX010001-2.MP4"]);
+    assert_eq!(recorded_copy(&c, &card), gopro.join("GX010001-2.MP4"));
+
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(up.join("GX010001.MP4")).unwrap() == first,
+        "the archived clip's only copy is untouched"
+    );
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
+}
+
+/// Merge goes through Move, so it had the same gap.
+#[test]
+fn a_trip_merged_into_an_archived_trip_never_takes_an_archived_clips_name() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived same-name merge test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, second) = archived_clip_and_its_namesake_in_java(&c, &card);
+
+    let r = reel_core::merge_trips(&c, "java", "bali").unwrap();
+    assert_eq!(r.renamed, vec!["GX010001-2.MP4"]);
+    assert!(!lib.join("java").exists(), "the emptied trip folds away");
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let up = cloud.join("bali/jaeho/gopro");
+    assert!(
+        fs::read(up.join("GX010001.MP4")).unwrap() == first,
+        "the archived clip's only copy is untouched"
+    );
+    assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
+}
+
 // ---- review: playlist, marks, clip server ----
 
 fn make_trip(lib: &Path, name: &str) -> PathBuf {
@@ -3595,7 +3676,8 @@ fn merge_folds_source_into_dest() {
 /// camera filename in two trips is exactly what `dedup` exists to surface. They
 /// resolve to one destination path, and nothing is on disk there when the plan is
 /// built, so a filesystem-only collision check passes both and `fs::rename`
-/// silently replaces the first with the second.
+/// silently replaces the first with the second. The second takes the next free
+/// numbered name, as an import would name it.
 #[test]
 fn two_sources_never_collapse_onto_one_destination_path() {
     let d = tempfile::tempdir().unwrap();
@@ -3620,17 +3702,15 @@ fn two_sources_never_collapse_onto_one_destination_path() {
     )
     .expect("move ok");
 
-    assert_eq!(r.moved, 1, "only one clip can occupy the destination path");
-    assert_eq!(r.skipped, 1, "the loser is reported, not silently dropped");
-    // Whichever won, the other's bytes must still exist somewhere.
-    let landed = lib.join("b/jaeho/dji/DJI_0001.MP4");
-    assert!(landed.is_file());
-    assert!(
-        from_a.is_file() || from_c.is_file(),
-        "the clip that lost the race is left where it was, never overwritten"
-    );
-    let survivors = [&from_a, &from_c].iter().filter(|p| p.is_file()).count();
-    assert_eq!(survivors, 1, "exactly one source moved");
+    assert_eq!(r.moved, 2, "both clips land, the second under a numbered name");
+    assert_eq!(r.renamed, vec!["DJI_0001-2.MP4"]);
+    let dji = lib.join("b/jaeho/dji");
+    let mut held: Vec<usize> = ["DJI_0001.MP4", "DJI_0001-2.MP4"]
+        .iter()
+        .map(|n| fs::metadata(dji.join(n)).unwrap().len() as usize)
+        .collect();
+    held.sort();
+    assert_eq!(held, vec![1_000_000, 2_000_000], "each clip's bytes survive");
 }
 
 /// `masters_in` skips `clips/`, so "no masters left" is not "nothing of value
@@ -4349,6 +4429,7 @@ fn a_tab_in_a_name_cannot_retarget_a_queued_op() {
             from: "src".into(),
             to: "dest\tx".into(),
             rel: "jaeho/dji/DJI_0001.MP4".into(),
+            to_rel: None,
         },
     );
     q.save(&p).unwrap();
@@ -4368,6 +4449,7 @@ fn a_tab_in_a_name_cannot_retarget_a_queued_op() {
             from: "src".into(),
             to: "dest\tx".into(),
             rel: "jaeho/dji/DJI_0001.MP4".into(),
+            to_rel: None,
         },
         "a move's destination and rel don't slide into each other"
     );
@@ -4399,6 +4481,7 @@ fn store_roundtrips() {
             from: "a".into(),
             to: "b".into(),
             rel: "jaeho/dji/A.MP4".into(),
+            to_rel: None,
         },
     );
     // a duplicate op isn't queued twice
@@ -4408,6 +4491,7 @@ fn store_roundtrips() {
             from: "a".into(),
             to: "b".into(),
             rel: "jaeho/dji/A.MP4".into(),
+            to_rel: None,
         },
     );
     q.save(&pend).unwrap();
@@ -5024,6 +5108,7 @@ fn renaming_a_trip_retargets_a_queued_move_into_it() {
                 from: "bali".into(),
                 to: "java".into(),
                 rel: "jaeho/dji/DJI_0001.MP4".into(),
+                to_rel: None,
             },
         );
     })

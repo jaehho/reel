@@ -511,6 +511,9 @@ pub struct MoveResult {
     pub skipped: usize,
     /// The cloud mirrored the move (or nothing in_cloud needed moving).
     pub cloud_synced: bool,
+    /// The names moved clips were saved under because the destination already
+    /// had theirs (`GX010001-2.MP4`).
+    pub renamed: Vec<String>,
 }
 
 /// Outcome of a permanent delete — clips (or a whole trip) erased for good. Your

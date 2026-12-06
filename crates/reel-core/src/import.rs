@@ -93,7 +93,7 @@ struct Job {
 }
 
 /// How far [`Publish::Beside`] counts before it gives up on a free name.
-const MAX_SAME_NAME: u32 = 9_999;
+pub(crate) const MAX_SAME_NAME: u32 = 9_999;
 
 /// How a proven copy takes its name in the library.
 pub(crate) enum Publish<'a> {
@@ -107,7 +107,7 @@ pub(crate) enum Publish<'a> {
 }
 
 /// `dest` for `n` 1, else `<stem>-<n>.<ext>` beside it.
-fn numbered(dest: &Path, n: u32) -> PathBuf {
+pub(crate) fn numbered(dest: &Path, n: u32) -> PathBuf {
     if n == 1 {
         return dest.to_path_buf();
     }
@@ -121,7 +121,7 @@ fn numbered(dest: &Path, n: u32) -> PathBuf {
 }
 
 /// The `n` for which [`numbered`] gives `p` from `dest`: 1 for `dest` itself.
-fn number_in(p: &Path, dest: &Path) -> Option<u32> {
+pub(crate) fn number_in(p: &Path, dest: &Path) -> Option<u32> {
     if p == dest {
         return Some(1);
     }
@@ -138,7 +138,7 @@ fn number_in(p: &Path, dest: &Path) -> Option<u32> {
 }
 
 /// The files in `dest`'s folder under `dest`'s name or a numbered one.
-fn named_alike(dest: &Path) -> Vec<PathBuf> {
+pub(crate) fn named_alike(dest: &Path) -> Vec<PathBuf> {
     let Some(entries) = dest.parent().and_then(|d| fs::read_dir(d).ok()) else {
         return Vec::new();
     };
@@ -291,6 +291,28 @@ pub(crate) fn copy_clip(
     Ok((at, copied))
 }
 
+/// The trip-relative names in `trip` that clips hold where no file may be: a
+/// clip archived or freed locally keeps its ledger row and its cloud copy, and
+/// Share would push a new clip under that name over the only copy. A file on disk
+/// needs no entry here; a publish that refuses to replace it covers that. Every
+/// way a clip enters a trip (import, Move, merge) keeps clear of these names.
+pub(crate) fn held_names(cfg: &Config, ledger: &Ledger, trip: &str) -> HashSet<String> {
+    let mut held: HashSet<String> = ledger
+        .rows
+        .iter()
+        .filter(|r| r.trip == trip)
+        .map(|r| row_rel(&r.person, &r.camera, &r.base))
+        .collect();
+    held.extend(FileSet::load(&cfg.base_path(trip)).files.into_keys());
+    held.extend(
+        load_cloud_cache(&cfg.cloud_cache_path(trip))
+            .files
+            .files
+            .into_keys(),
+    );
+    held
+}
+
 /// Copy every master captured in `[w0, w1]` on the inserted card into `trip`,
 /// skipping clips already owned (here or elsewhere). Creates the trip if new.
 /// Returns a summary; `on` streams per-chunk progress.
@@ -332,23 +354,7 @@ pub fn import_window(
         .map_err(|e| format!("couldn't write ledger: {e}"))
     };
     let mut here_rows: Vec<LedgerRow> = Vec::new();
-    // Names in this trip that other clips hold where no file may be: a clip
-    // archived or freed locally keeps its ledger row and its cloud copy, and Share
-    // would push a new clip under that name over the only copy. A file on disk
-    // needs no entry here; the copy's publish refuses to replace it.
-    let mut held: HashSet<String> = ledger
-        .rows
-        .iter()
-        .filter(|r| r.trip == trip)
-        .map(|r| row_rel(&r.person, &r.camera, &r.base))
-        .collect();
-    held.extend(FileSet::load(&cfg.base_path(trip)).files.into_keys());
-    held.extend(
-        load_cloud_cache(&cfg.cloud_cache_path(trip))
-            .files
-            .files
-            .into_keys(),
-    );
+    let held = held_names(cfg, &ledger, trip);
 
     // Plan: which in-window masters are new here, already here, or another trip's.
     let mut jobs: Vec<Job> = Vec::new();

@@ -236,11 +236,14 @@ impl FileSet {
 /// (whose local trip is already gone, so nothing anchors the compare).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingOp {
-    /// Move one clip's cloud copy `<remote>/<from>/<rel>` → `<remote>/<to>/<rel>`.
+    /// Move one clip's cloud copy `<remote>/<from>/<rel>` → `<remote>/<to>/<rel>`,
+    /// or to `<remote>/<to>/<to_rel>` when the move gave the clip a numbered name
+    /// because its own was taken in `to`.
     Move {
         from: String,
         to: String,
         rel: String,
+        to_rel: Option<String>,
     },
     /// Rename your subtree `<remote>/<old>/<user>` → `<remote>/<new>/<user>`.
     Rename { old: String, new: String },
@@ -251,6 +254,14 @@ pub enum PendingOp {
 impl PendingOp {
     /// The trip this op is "about" for panel grouping (the destination for a
     /// move, since that's the trip the user is looking at).
+    /// Where a move puts the clip in its destination trip.
+    pub fn dest_rel(&self) -> Option<&str> {
+        match self {
+            PendingOp::Move { rel, to_rel, .. } => Some(to_rel.as_deref().unwrap_or(rel)),
+            _ => None,
+        }
+    }
+
     pub fn trip(&self) -> &str {
         match self {
             PendingOp::Move { to, .. } => to,
@@ -285,6 +296,10 @@ impl Pending {
                         from: tsv_unescape(f[2]),
                         to: tsv_unescape(f[3]),
                         rel: tsv_unescape(f[4]),
+                        to_rel: f
+                            .get(5)
+                            .filter(|r| !r.is_empty())
+                            .map(|r| tsv_unescape(r)),
                     },
                     "rename" if f.len() >= 4 => PendingOp::Rename {
                         old: tsv_unescape(f[2]),
@@ -308,11 +323,17 @@ impl Pending {
         let mut s = String::new();
         for (when, op) in &self.rows {
             let line = match op {
-                PendingOp::Move { from, to, rel } => format!(
-                    "{when}\tmove\t{}\t{}\t{}",
+                PendingOp::Move {
+                    from,
+                    to,
+                    rel,
+                    to_rel,
+                } => format!(
+                    "{when}\tmove\t{}\t{}\t{}\t{}",
                     tsv_escape(from),
                     tsv_escape(to),
-                    tsv_escape(rel)
+                    tsv_escape(rel),
+                    to_rel.as_deref().map(tsv_escape).unwrap_or_default()
                 ),
                 PendingOp::Rename { old, new } => {
                     format!("{when}\trename\t{}\t{}\t", tsv_escape(old), tsv_escape(new))
