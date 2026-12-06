@@ -22,6 +22,7 @@
 //! Pure engine — no GUI dep, so it's exercised headlessly in `tests/engine.rs`.
 
 use crate::config::Config;
+use crate::durable;
 use crate::import::{held_names, named_alike, number_in, numbered, MAX_SAME_NAME};
 use crate::ledger::Ledger;
 use crate::media::{fileid_of, masters_in, native_proxy_of, rel_stem, under};
@@ -180,28 +181,44 @@ fn relocate(src: &Path, dst: &Path) -> io::Result<()> {
 /// unlink where the filesystem has links, else a copy through a temp file that
 /// takes the name with tempfile's `persist_noclobber`. Either way a file that
 /// holds `dst` already, or takes it in the meantime (an import publishing beside
-/// us), fails this with `AlreadyExists` instead of being overwritten.
-fn relocate_beside(src: &Path, dst: &Path) -> io::Result<()> {
+/// us), fails this with `AlreadyExists` instead of being overwritten. The new
+/// name is synced into every folder up to `lib` before the old one goes, and if
+/// the old one can't go, the new one is taken back, so the clip is never in
+/// neither place and never left in both.
+fn relocate_beside(src: &Path, dst: &Path, lib: &Path) -> io::Result<()> {
     let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
         return Err(io::Error::other("a move's destination has no folder"));
     };
     fs::create_dir_all(dir)?;
+    let let_go_of_src = || {
+        durable::sync_dirs_up_to(dir, lib)
+            .and_then(|()| fs::remove_file(src))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(dst);
+            })
+    };
     match fs::hard_link(src, dst) {
-        Ok(()) => return fs::remove_file(src),
+        Ok(()) => return let_go_of_src(),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
         Err(_) => {} // another device, or a filesystem without links
     }
-    // The temp name carries the import's partial tag, so Share leaves it out and
-    // the sweeps can clear it if this copy dies partway.
+    // The temp file follows the import's protocol (its partial tag, so Share
+    // leaves it out, and a lock held from before its first byte, so an import's
+    // sweep of abandoned copies leaves it alone while this copy runs).
     let mut prefix = name.to_os_string();
     prefix.push(PARTIAL_TAG);
-    let tmp = tempfile::Builder::new().prefix(&prefix).tempfile_in(dir)?;
-    fs::copy(src, tmp.path())?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .permissions(fs::metadata(src)?.permissions())
+        .tempfile_in(dir)?;
+    tmp.as_file().lock()?;
+    io::copy(&mut File::open(src)?, tmp.as_file_mut())?;
     if let Ok(mt) = fs::metadata(src).and_then(|m| m.modified()) {
         let _ = tmp.as_file().set_modified(mt);
     }
+    durable::sync_file(tmp.as_file(), tmp.path())?;
     tmp.persist_noclobber(dst).map_err(|e| e.error)?;
-    fs::remove_file(src)
+    let_go_of_src()
 }
 
 /// `name` with its leading `stem` swapped for `new_stem`, the way a master's
@@ -222,7 +239,7 @@ fn restemmed(name: &str, stem: &str, new_stem: &str) -> String {
 /// A master that took a numbered name takes its sidecars along under its new
 /// stem. A GoPro `GL…LRV` pairs with its master by the camera's numbering, which
 /// a numbered name lacks, so it lands as `<new stem>.LRV`, kept but unpaired.
-fn move_sidecars(master_src: &Path, master_dst: &Path) {
+fn move_sidecars(master_src: &Path, master_dst: &Path, lib: &Path) {
     let (Some(stem), Some(new_stem), Some(srcdir), Some(dstdir)) = (
         master_src.file_stem().and_then(|s| s.to_str()),
         master_dst.file_stem().and_then(|s| s.to_str()),
@@ -240,13 +257,13 @@ fn move_sidecars(master_src: &Path, master_dst: &Path) {
                 (true, Some(ext)) => format!("{new_stem}.{ext}"),
                 (true, None) => new_stem.to_string(),
             };
-            let _ = relocate_beside(&np, &dstdir.join(to));
+            let _ = relocate_beside(&np, &dstdir.join(to), lib);
         }
     }
     for ext in ["THM", "thm"] {
         let thm = srcdir.join(format!("{stem}.{ext}"));
         if thm.is_file() {
-            let _ = relocate_beside(&thm, &dstdir.join(format!("{new_stem}.{ext}")));
+            let _ = relocate_beside(&thm, &dstdir.join(format!("{new_stem}.{ext}")), lib);
         }
     }
 }
@@ -273,7 +290,7 @@ fn move_cached_proxy(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str)
 /// keeps the cut intact. A cut whose name is taken there belongs to another clip
 /// and is never replaced: this one stays in the source, where a merge's
 /// `carry_orphan_cuts` picks it up under a suffixed name. Returns how many moved.
-fn move_cut_clips(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str) -> usize {
+fn move_cut_clips(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str, lib: &Path) -> usize {
     let prefix = format!("{stem}_c");
     let mut moved = 0;
     if let Ok(rd) = fs::read_dir(src_dir.join("clips")) {
@@ -281,7 +298,7 @@ fn move_cut_clips(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str) ->
             let p = e.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let to = dst_dir.join("clips").join(restemmed(name, stem, new_stem));
-            if name.starts_with(&prefix) && relocate_beside(&p, &to).is_ok() {
+            if name.starts_with(&prefix) && relocate_beside(&p, &to, lib).is_ok() {
                 moved += 1;
             }
         }
@@ -460,12 +477,12 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
     let mut moved_plans: Vec<&Plan> = Vec::new();
 
     for p in &plans {
-        if relocate_beside(&p.master_src, &p.master_dst).is_err() {
+        if relocate_beside(&p.master_src, &p.master_dst, &cfg.lib).is_err() {
             continue; // leave everything else consistent; just don't count it
         }
-        move_sidecars(&p.master_src, &p.master_dst);
+        move_sidecars(&p.master_src, &p.master_dst, &cfg.lib);
         move_cached_proxy(&p.src_dir, &dst_dir, &p.stem, &p.new_stem);
-        clips += move_cut_clips(&p.src_dir, &dst_dir, &p.stem, &p.new_stem);
+        clips += move_cut_clips(&p.src_dir, &dst_dir, &p.stem, &p.new_stem, &cfg.lib);
         let new_base = p
             .master_dst
             .file_name()

@@ -5187,6 +5187,51 @@ fn offline_move_queues_then_reconcile_applies() {
     );
 }
 
+/// A shared clip moved offline into a trip that already has its name takes a
+/// numbered one there, and the queued cloud move replays to that name, not over
+/// the other clip's.
+#[test]
+fn an_offline_move_onto_a_taken_name_replays_to_the_numbered_one() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (lib, cloud, c, trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    let java = make_trip(&lib, "java");
+    touch(
+        &java.join("jaeho/dji/DJI_0001.MP4"),
+        2,
+        1_000_000,
+        1_700_000_300,
+    );
+    let master = trip.join("jaeho/dji/DJI_0001.MP4");
+
+    let mut c_off = c.clone();
+    c_off.remote = "reel_absent_remote_n:cloud".into();
+    let r = reel_core::move_clips(&c_off, &[master.display().to_string()], "java").unwrap();
+    assert_eq!(r.renamed, vec!["DJI_0001-2.MP4"]);
+    assert!(!r.cloud_synced);
+
+    let s = reel_core::sync_status(&c, "java", true).expect("status");
+    let to_push: Vec<&str> = s.to_push.iter().map(|f| f.rel.as_str()).collect();
+    assert!(
+        !to_push.contains(&"jaeho/dji/DJI_0001-2.MP4"),
+        "the queued move covers the numbered copy: {to_push:?}"
+    );
+    let r = reel_core::reconcile(&c, "java", reel_core::SyncActions::default(), |_| {})
+        .expect("reconcile");
+    assert_eq!(r.replayed, 1);
+    assert_eq!(
+        fs::metadata(cloud.join("java/jaeho/dji/DJI_0001-2.MP4"))
+            .unwrap()
+            .len(),
+        2_000_000,
+        "the moved clip's cloud copy follows it to its numbered name"
+    );
+    assert!(!cloud.join("bali/jaeho/dji/DJI_0001.MP4").exists());
+}
+
 #[test]
 fn offline_rename_queues_and_does_not_offer_reupload() {
     if !have_rclone() {
