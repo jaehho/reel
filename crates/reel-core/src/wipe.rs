@@ -131,9 +131,15 @@ fn verify_in_cloud(
     let _ = fs::remove_file(&list);
     match ok {
         Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
-            "'{trip}' isn't fully in the cloud — Share it first; nothing deleted"
-        )),
+        // As in Archive: Share is the step that loses a clip when two ledger rows
+        // record one file, so the refusal must not send the owner there.
+        Ok(false) => Err(match crate::push::doubled_paths(cfg, trip) {
+            Some(doubled) => format!(
+                "'{trip}' isn't fully in the cloud, and Share would replace a clip there: {doubled}. {}; nothing deleted",
+                crate::push::doubled_paths_advice(cfg, trip)
+            ),
+            None => format!("'{trip}' isn't fully in the cloud — Share it first; nothing deleted"),
+        }),
         Err(e) => Err(e),
     }
 }
