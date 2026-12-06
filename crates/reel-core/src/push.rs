@@ -74,11 +74,14 @@ pub(crate) fn doubled_paths(cfg: &Config, trip: &str) -> Option<String> {
                 .filter(|r| Some(&r.id) != holds.as_ref())
                 .map(|r| r.id.as_str())
                 .collect();
+            let (whose, ids) = if others.len() == 1 {
+                ("the other's row has content id", others[0].to_string())
+            } else {
+                ("the others' rows have content ids", others.join(", "))
+            };
             format!(
-                "{trip}/{rel} is recorded for {} clips but holds one (the row{} it doesn't hold: content id {})",
-                rows.len(),
-                if others.len() == 1 { "" } else { "s" },
-                others.join(", ")
+                "{trip}/{rel} is recorded for {} clips but holds only one; {whose} {ids}",
+                rows.len()
             )
         })
         .collect();
