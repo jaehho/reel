@@ -2364,6 +2364,33 @@ fn move_refuses_a_file_two_ledger_rows_record() {
     );
 }
 
+/// The card reclaim's cloud check fails on that file too, and its refusal said
+/// "Share it first".
+#[test]
+fn the_reclaim_does_not_send_you_to_share_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows reclaim test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (_, first_id) = two_rows_on_one_file_in_shared_bali(&c, &card);
+
+    let err = reel_core::plan_reclaim(&c, None, false, |_| {}).unwrap_err();
+    assert!(
+        err.contains(&first_id) && err.contains("Don't Share") && !err.contains("Share it first"),
+        "the refusal must not send the owner to Share: {err}"
+    );
+    assert!(card.is_file(), "nothing deleted");
+}
+
 /// Merge goes through Move, so it had the same way around Share's refusal.
 #[test]
 fn merge_refuses_a_trip_with_a_file_two_ledger_rows_record() {
