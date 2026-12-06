@@ -1341,7 +1341,7 @@ function importSummary(r) {
 
 function onImportProgress(p) {
   impProg.hidden = false;
-  impFile.textContent = p.file;
+  impFile.textContent = p.checking ? `Checking ${p.file} against the card…` : p.file;
   const frac = p.totalBytes ? p.copiedBytes / p.totalBytes : 0;
   impPct.textContent = `${Math.round(frac * 100)}%  ·  ${p.fileIndex}/${p.fileCount}`;
   setBar(frac);
@@ -1459,6 +1459,7 @@ const cSummary = $("#confirm-summary");
 const cErr = $("#confirm-error");
 const cGo = $("#confirm-go");
 const cAlt = $("#confirm-alt");
+const cRepair = $("#confirm-repair");
 const cCancel = $("#confirm-cancel");
 
 let confirmBusy = false; // true while committing — block dismiss mid-delete
@@ -1472,7 +1473,9 @@ function onCheckProgress(p) {
   cCount.textContent = p.total ? `${p.done}/${p.total}` : "";
   cStage.textContent =
     p.phase === "match"
-      ? "Matching card files…"
+      ? p.label
+        ? `Matching ${p.label} with your library…`
+        : "Matching card files…"
       : p.label
       ? `Verifying ${p.label} in the cloud…`
       : "Verifying in the cloud…";
@@ -1488,24 +1491,32 @@ function mkChannel(handler) {
 }
 
 // Wait for the user's choice: "go" (danger confirm), "alt" (the subdued
-// secondary action, e.g. clear-offline), or "cancel" (any dismissal). `offerAlt`
-// shows/hides the secondary button for this wait.
-function awaitChoice(offerAlt) {
+// secondary action, e.g. clear-offline), "repair" (mend what the plan left
+// behind, e.g. copy a clip again from the card) or "cancel" (any dismissal).
+// `offerAlt` shows/hides the secondary button for this wait, and `repairLabel`
+// names the repair button, which shows only when there is one.
+function awaitChoice(offerAlt, repairLabel = null) {
   cAlt.hidden = !offerAlt;
+  cRepair.hidden = !repairLabel;
+  cRepair.textContent = repairLabel || "";
   return new Promise((resolve) => {
     const settle = (v) => {
       cGo.removeEventListener("click", onGo);
       cAlt.removeEventListener("click", onAlt);
+      cRepair.removeEventListener("click", onRepair);
       cCancel.removeEventListener("click", onNo);
       cdlg.removeEventListener("close", onNo);
       cAlt.hidden = true;
+      cRepair.hidden = true;
       resolve(v);
     };
     const onGo = () => settle("go");
     const onAlt = () => settle("alt");
+    const onRepair = () => settle("repair");
     const onNo = () => settle("cancel");
     cGo.addEventListener("click", onGo);
     cAlt.addEventListener("click", onAlt);
+    cRepair.addEventListener("click", onRepair);
     cCancel.addEventListener("click", onNo);
     cdlg.addEventListener("close", onNo);
   });
@@ -1522,8 +1533,23 @@ function showConfirmError(e) {
 
 // Run a verify → confirm → commit flow. `plan(channel)` / `commit(channel)` are
 // thunks invoking the matching Tauri commands; `summarize` turns the plan into
-// the confirm copy, `done` turns the result into a toast line.
-async function runDestructive({ title, meta, confirmLabel, plan, summarize, commit, done, alt }) {
+// the confirm copy, `done` turns the result into a toast line. `ready(plan)`, when
+// given, says whether the plan has anything to commit. `repair`, when given,
+// offers a way to mend what a plan left behind: `label(plan)` names the button
+// (null hides it), `run(plan, channel)` does the work with `progress` streaming
+// over the channel, `done(result)` is the toast, and the plan is then made again.
+async function runDestructive({
+  title,
+  meta,
+  confirmLabel,
+  plan,
+  summarize,
+  commit,
+  done,
+  alt,
+  ready,
+  repair,
+}) {
   cTitle.textContent = title;
   cMeta.textContent = meta;
   cGo.textContent = confirmLabel;
@@ -1546,6 +1572,7 @@ async function runDestructive({ title, meta, confirmLabel, plan, summarize, comm
     cErr.hidden = true;
     cAlt.hidden = true;
     cGo.disabled = true;
+    cGo.hidden = false;
     cCancel.disabled = false;
     confirmBusy = false;
 
@@ -1571,12 +1598,37 @@ async function runDestructive({ title, meta, confirmLabel, plan, summarize, comm
     cCheck.hidden = true;
     cSummary.innerHTML = curSummarize(planned);
     cSummary.hidden = false;
-    cGo.disabled = false;
-    const choice = await awaitChoice(offerAlt);
+    const committable = ready ? ready(planned) : true;
+    cGo.disabled = !committable;
+    cGo.hidden = !committable;
+    // A plan with nothing to delete has nothing a skipped cloud check could add.
+    const choice = await awaitChoice(
+      offerAlt && committable,
+      repair ? repair.label(planned) : null
+    );
     if (choice === "alt") {
       ({ plan: curPlan, summarize: curSummarize } = adoptAlt(alt));
       offerAlt = false;
       continue;
+    }
+    if (choice === "repair") {
+      confirmBusy = true;
+      cGo.disabled = true;
+      cCancel.disabled = true;
+      cSummary.hidden = true;
+      cCheck.hidden = false;
+      cStage.textContent = "Working…";
+      cCount.textContent = "";
+      setCBar(0);
+      try {
+        toast(repair.done(await repair.run(planned, mkChannel(repair.progress))));
+      } catch (e) {
+        confirmBusy = false;
+        showConfirmError(e);
+        await awaitChoice(false);
+        return;
+      }
+      continue; // plan again: the mended clips can now be cleared
     }
     if (choice !== "go") return;
 
@@ -1626,12 +1678,45 @@ cdlg.addEventListener("click", (e) => {
 });
 
 // ---- card reclaim (wipe) ----
-function reclaimSummary(plan) {
-  const where = plan.trips.length ? ` from ${esc(plan.trips.join(", "))}` : "";
+const MISMATCH_NAMES_SHOWN = 5;
+
+// What a reclaim leaves on the card and why, as HTML, or "" when it leaves nothing.
+// Clips whose library copy differs from the card are named: they are the ones a
+// reclaim exists to catch, and the owner has to know which to look at.
+function reclaimLeft(plan) {
   const left = [];
   if (plan.notImported) left.push(`${plan.notImported} not imported`);
-  if (plan.notVerified) left.push(`${plan.notVerified} not verified`);
-  const tail = left.length ? ` <span class="left">${left.join(", ")} — left on the card.</span>` : "";
+  if (plan.missingLocally) left.push(`${plan.missingLocally} missing from your library`);
+  const n = plan.mismatched.length;
+  if (n) {
+    const names = plan.mismatched.map((p) => p.split("/").pop());
+    const more = n > MISMATCH_NAMES_SHOWN ? ` and ${n - MISMATCH_NAMES_SHOWN} more` : "";
+    const shown = esc(names.slice(0, MISMATCH_NAMES_SHOWN).join(", ")) + more;
+    left.push(`${n} whose library ${n === 1 ? "copy differs" : "copies differ"} from the card (${shown})`);
+  }
+  if (!left.length) return "";
+  let text = `${left.join(", ")} — left on the card.`;
+  const fixable = plan.recopy.length;
+  if (fixable) text += ` Copy again replaces ${fixable === n ? (n === 1 ? "that copy" : "those copies") : `${fixable} of those copies`} with the card's.`;
+  const stuck = n - fixable;
+  if (stuck) {
+    const one = stuck === 1;
+    text += ` ${one ? "One can't" : `${stuck} can't`} be copied again from here (no hash from ${one ? "its" : "their"} import says which is right, or another clip has the same name), so compare ${one ? "it" : "them"} with the card yourself.`;
+  }
+  return text;
+}
+
+// A plan with nothing to delete still comes back when imported clips stay behind,
+// so the dialog says which and why instead of a dead end.
+function reclaimNothing(plan) {
+  return `Nothing here can be cleared yet. ${reclaimLeft(plan)}`;
+}
+
+function reclaimSummary(plan) {
+  if (!plan.files.length) return reclaimNothing(plan);
+  const where = plan.trips.length ? ` from ${esc(plan.trips.join(", "))}` : "";
+  const left = reclaimLeft(plan);
+  const tail = left ? ` <span class="left">${left}</span>` : "";
   return `<span class="free">${plural(plan.files.length, "clip")} · ${fmtBytes(
     plan.bytes
   )}</span> verified in the cloud${where} and safe to delete.${tail}`;
@@ -1640,12 +1725,25 @@ function reclaimSummary(plan) {
 // Offline reclaim: no cloud check, so the summary is a warning — the footage will
 // rest on a single local copy in the library, with no cloud backup.
 function reclaimOfflineSummary(plan) {
+  if (!plan.files.length) return reclaimNothing(plan);
   const where = plan.trips.length ? ` in ${esc(plan.trips.join(", "))}` : "";
-  const left = [];
-  if (plan.notImported) left.push(`${plan.notImported} not imported`);
-  if (plan.notVerified) left.push(`${plan.notVerified} missing locally`);
-  const tail = left.length ? ` <span class="left">${left.join(", ")} — left on the card.</span>` : "";
+  const left = reclaimLeft(plan);
+  const tail = left ? ` <span class="left">${left}</span>` : "";
   return `<span class="free">${plural(plan.files.length, "clip")} · ${fmtBytes(plan.bytes)}</span> imported${where} — <strong>not verified in the cloud.</strong> Deleting leaves a single copy in your library, no cloud backup.${tail}`;
+}
+
+// Copying a clip again from the card, in the confirm dialog's progress row.
+function onRecopyProgress(p) {
+  cStage.textContent = p.checking
+    ? `Checking ${p.file} against the card…`
+    : `Copying ${p.file} again from the card…`;
+  cCount.textContent = `${p.fileIndex}/${p.fileCount}`;
+  setCBar(p.totalBytes ? p.copiedBytes / p.totalBytes : 0);
+}
+
+function recopyDone(res) {
+  const copied = `Copied ${plural(res.copied, "clip")} again from the card`;
+  return res.left.length ? `${copied} · left as it was: ${res.left.join("; ")}` : copied;
 }
 
 function openWipe({ window: win, label, offline = false }) {
@@ -1667,6 +1765,13 @@ function openWipe({ window: win, label, offline = false }) {
     confirmLabel: offline ? "Delete from card (offline)" : "Delete from card",
     plan: planWith(offline),
     summarize: offline ? reclaimOfflineSummary : reclaimSummary,
+    ready: (p) => p.files.length > 0,
+    repair: {
+      label: (p) => (p.recopy.length ? "Copy again from the card" : null),
+      run: (p, channel) => invoke("recopy_from_card", { channel, files: p.recopy }),
+      progress: onRecopyProgress,
+      done: recopyDone,
+    },
     commit: () => invoke("commit_reclaim", { files }),
     done: (res) => `Reclaimed ${plural(res.deleted, "clip")} · ${fmtBytes(res.bytes)} from the card`,
     // Starting online, offer a fallback to clear without the cloud check — the

@@ -5,9 +5,9 @@ use reel_core::{
     ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, Config, Contributor, CutProgress,
     CutResult, DeletePreview, DeleteResult, DupProgress, DupReport, DupResolution,
     DupResolveResult, ImportProgress, ImportResult, Mark, MoveResult, Playlist, PullProgress,
-    PullResult, PushProgress, PushResult, ReclaimPlan, ReclaimResult, Sharee, StillResult,
-    SyncActions, SyncPlan, SyncProgress, SyncResult, TimelineResult, Trip, TripShare, TripSync,
-    WipeProgress,
+    PullResult, PushProgress, PushResult, ReclaimPlan, ReclaimResult, RecopyResult, Sharee,
+    StillResult, SyncActions, SyncPlan, SyncProgress, SyncResult, TimelineResult, Trip, TripShare,
+    TripSync, WipeProgress,
 };
 use std::path::Path;
 use tauri::ipc::Channel;
@@ -182,6 +182,29 @@ pub async fn commit_reclaim(files: Vec<String>) -> Result<ReclaimResult, String>
     {
         Ok(result) => result,
         Err(join) => Err(format!("reclaim commit failed: {join}")),
+    }
+}
+
+/// Copy card files a reclaim plan listed in `recopy` over their local copies
+/// again, each checked against the hash its import recorded. Streams import-shaped
+/// progress over `channel`; runs off the UI thread.
+#[tauri::command]
+pub async fn recopy_from_card(
+    channel: Channel<ImportProgress>,
+    files: Vec<String>,
+) -> Result<RecopyResult, String> {
+    let cfg = Config::from_env();
+    match tauri::async_runtime::spawn_blocking(move || {
+        reel_core::log::timed("recopy_from_card", || {
+            reel_core::recopy_from_card(&cfg, &files, |p| {
+                let _ = channel.send(p);
+            })
+        })
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join) => Err(format!("copy task failed: {join}")),
     }
 }
 

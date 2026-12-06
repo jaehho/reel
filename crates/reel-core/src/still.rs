@@ -104,6 +104,7 @@ pub fn grab_still(cfg: &Config, master: &Path, t: f64) -> Result<StillResult, St
             bytes: bytes.to_string(),
             captured: when.to_string(),
             imported_at: now_epoch().to_string(),
+            blake3: String::new(),
         };
         let _ = Ledger::update(&cfg.ledger_path(), |l| l.upsert(row));
     }

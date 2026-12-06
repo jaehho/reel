@@ -8,16 +8,29 @@
 //! are ever deleted; a card file that's unimported, mismatched, or missing from
 //! the cloud stays put. Losing the only copy of footage is unrecoverable, so the
 //! cloud check aborts the whole reclaim on the first miss.
+//!
+//! "Matching" means the bytes, not the size: the local copy has to hash to the
+//! BLAKE3 its ledger row recorded when import read the card. A row from before
+//! imports hashed has nothing to compare against, so planning compares that card
+//! file with its local copy whole and records the hash when they match; until
+//! then, commit refuses it. A clip whose local copy is there but differs is named
+//! in the plan, and `recopy_from_card` copies it again when its card file still
+//! holds the bytes recorded at import.
 
 use crate::cards::{card_panoramas, card_roots, RawPano};
 use crate::config::Config;
-use crate::ledger::Ledger;
+use crate::durable::hash_file;
+use crate::import::copy_clip;
+use crate::ledger::{Ledger, LedgerRow};
 use crate::media::{fileid_of, is_photo, masters_under};
-use crate::model::{ReclaimPlan, ReclaimResult, WipePhase, WipeProgress};
+use crate::model::{
+    ImportProgress, ReclaimPlan, ReclaimResult, RecopyResult, WipePhase, WipeProgress,
+};
 use crate::rclone;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 fn base_of(p: &Path) -> String {
@@ -25,6 +38,51 @@ fn base_of(p: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string()
+}
+
+/// Where the ledger says `row`'s local copy lives.
+fn local_copy(cfg: &Config, row: &LedgerRow) -> PathBuf {
+    cfg.lib
+        .join(&row.trip)
+        .join(&row.person)
+        .join(&row.camera)
+        .join(&row.base)
+}
+
+/// Where the last plan wrote what it proved for each file it cleared, one line
+/// each: the card path, then for a master its content id and its local copy's
+/// [`stamp`] (both empty for a panorama frame, which rides its photo's fate).
+/// Commit deletes only what this vouches for, so a card swapped at the confirm
+/// dialog, or a local copy that changed while it was open, deletes nothing.
+fn plan_memo(cfg: &Config) -> PathBuf {
+    cfg.state_dir.join("reclaim-plan.tsv")
+}
+
+/// What changes when a file's bytes do: a write moves its size or ctime, which no
+/// caller can set back, and a replacement moves its inode.
+fn stamp(p: &Path) -> Option<String> {
+    let m = fs::metadata(p).ok()?;
+    Some(format!(
+        "{}:{}:{}.{:09}",
+        m.ino(),
+        m.len(),
+        m.ctime(),
+        m.ctime_nsec()
+    ))
+}
+
+/// Can `recopy_from_card` mend `row`'s local copy? Only with a hash recorded at
+/// import, which the card file has to match before anything is replaced; a row
+/// without one leaves no way to tell whether the card or the copy went bad. And
+/// only when no other row puts its clip at the same local path, where a copy for
+/// one would overwrite the other's.
+fn recopyable(ledger: &Ledger, row: &LedgerRow) -> bool {
+    row.proof().is_some()
+        && !ledger.rows.iter().any(|r| {
+            r.id != row.id
+                && (&r.trip, &r.person, &r.camera, &r.base)
+                    == (&row.trip, &row.person, &row.camera, &row.base)
+        })
 }
 
 /// Confirm `<lib>/<trip>/<rels…>` all hash-match in `<remote>/<trip>`, streaming
@@ -80,6 +138,30 @@ fn verify_in_cloud(
     }
 }
 
+/// What a card file's ledger row proves about its local copy.
+enum Proof {
+    /// The local copy hashes to the hash recorded when it was copied.
+    Recorded,
+    /// The row has no hash, and the card file and the local copy hash the same.
+    Matched(blake3::Hash),
+    /// Nothing shown: the hashes differ, or a file can't be read.
+    Differs,
+}
+
+fn prove(row: &LedgerRow, card: &Path, local: &Path) -> Proof {
+    let Ok(here) = hash_file(local) else {
+        return Proof::Differs;
+    };
+    match row.proof() {
+        Some(recorded) if recorded == here => Proof::Recorded,
+        Some(_) => Proof::Differs,
+        None => match hash_file(card) {
+            Ok(there) if there == here => Proof::Matched(here),
+            _ => Proof::Differs,
+        },
+    }
+}
+
 /// Work out what a reclaim would delete. `window` scopes it to one capture
 /// session (`[w0, w1]`, as the card panel offers per session); `None` considers
 /// every master on the card. With `offline` true the cloud check is skipped — the
@@ -94,6 +176,7 @@ pub fn plan_reclaim(
     if roots.is_empty() {
         return Err("no card inserted".into());
     }
+    let _ = fs::remove_file(plan_memo(cfg));
     // Captures eligible for reclaim — videos and photos both. `masters_under`
     // skips the PANORAMA/ source frames; those are swept below, riding the fate of
     // their stitched photo (which we did import) rather than matched on their own.
@@ -107,12 +190,17 @@ pub fn plan_reclaim(
 
     let ledger = Ledger::load(&cfg.ledger_path());
     let mut ok: Vec<(PathBuf, u64)> = Vec::new();
+    let mut memo = String::new();
+    let mut matched: Vec<(String, blake3::Hash)> = Vec::new();
     let mut cloud_rels: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut not_imported = 0usize;
-    let mut not_verified = 0usize;
+    let mut missing_locally = 0usize;
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut recopy: Vec<String> = Vec::new();
 
     // Match each card capture to its local copy via the ledger. Only files we can
-    // place AND whose local size agrees are eligible; the rest stay on the card.
+    // place AND whose local copy is proven to hold their bytes are eligible; the
+    // rest stay on the card.
     // The local path and cloud rel use the ledger's recorded `person/camera/base`.
     let total = files.len() as u64;
     for (i, (_, path)) in files.iter().enumerate() {
@@ -131,16 +219,42 @@ pub fn plan_reclaim(
             not_imported += 1;
             continue;
         };
-        let localf = cfg
-            .lib
-            .join(&row.trip)
-            .join(&row.person)
-            .join(&row.camera)
-            .join(&row.base);
-        if fs::metadata(&localf).map(|m| m.len()).ok() != Some(size) {
-            not_verified += 1;
+        let localf = local_copy(cfg, row);
+        let Ok(local_size) = fs::metadata(&localf).map(|m| m.len()) else {
+            missing_locally += 1;
             continue;
+        };
+        let proof = if local_size == size {
+            prove(row, path, &localf)
+        } else {
+            Proof::Differs
+        };
+        match proof {
+            Proof::Recorded => {}
+            Proof::Matched(h) => matched.push((fid.clone(), h)),
+            Proof::Differs => {
+                crate::log::event(
+                    crate::log::Level::Warn,
+                    "engine",
+                    "reclaim: local copy not proven to match the card",
+                    Some(serde_json::json!({
+                        "card": path.display().to_string(),
+                        "local": localf.display().to_string(),
+                        "recorded": row.proof().is_some(),
+                    })),
+                );
+                mismatched.push(path.display().to_string());
+                if recopyable(&ledger, row) {
+                    recopy.push(path.display().to_string());
+                }
+                continue;
+            }
         }
+        let Some(local_stamp) = stamp(&localf) else {
+            missing_locally += 1;
+            continue;
+        };
+        memo.push_str(&format!("{}\t{fid}\t{local_stamp}\n", path.display()));
         ok.push((path.clone(), size));
         cloud_rels
             .entry(row.trip.clone())
@@ -148,7 +262,19 @@ pub fn plan_reclaim(
             .push(format!("{}/{}/{}", row.person, row.camera, row.base));
     }
 
-    if ok.is_empty() {
+    if !matched.is_empty() {
+        Ledger::update(&cfg.ledger_path(), |l| {
+            for (id, h) in &matched {
+                l.record_proof(id, h);
+            }
+        })
+        .map_err(|e| format!("couldn't record the verified copies: {e}"))?;
+    }
+
+    // With nothing imported there is nothing to say but that. A plan with nothing
+    // to delete but imported clips left behind still goes back, so the owner sees
+    // which clips stay and why.
+    if ok.is_empty() && missing_locally == 0 && mismatched.is_empty() {
         return Err(
             "nothing here is verified-imported yet — import and share these clips first".into(),
         );
@@ -189,19 +315,97 @@ pub fn plan_reclaim(
             if pano_cleared(&raw, &card_photos, &safe_photos) {
                 for photo in raw.photos {
                     bytes += fs::metadata(&photo).map(|m| m.len()).unwrap_or(0);
+                    memo.push_str(&format!("{}\t\t\n", photo.display()));
                     files.push(photo.display().to_string());
                 }
             }
         }
     }
 
+    crate::store::write_atomic(&plan_memo(cfg), &memo)
+        .map_err(|e| format!("couldn't record the plan: {e}"))?;
     Ok(ReclaimPlan {
         bytes,
         files,
         trips: cloud_rels.keys().cloned().collect(),
         not_imported,
-        not_verified,
+        missing_locally,
+        mismatched,
+        recopy,
         offline,
+    })
+}
+
+/// Copy each of `files`, card paths a plan listed in `recopy`, over its local
+/// copy again, through the same copy, sync and read-back as an import. The bytes
+/// read off the card have to hash to what the import recorded, or that local copy
+/// stays as it is. Streams import-shaped progress through `on`.
+pub fn recopy_from_card(
+    cfg: &Config,
+    files: &[String],
+    mut on: impl FnMut(ImportProgress),
+) -> Result<RecopyResult, String> {
+    let roots = card_roots(cfg);
+    if roots.is_empty() {
+        return Err("no card inserted".into());
+    }
+    let ledger = Ledger::load(&cfg.ledger_path());
+    let mut left: Vec<String> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, blake3::Hash, u64)> = Vec::new();
+    for f in files {
+        let card = PathBuf::from(f);
+        let row = fileid_of(&card).ok().and_then(|id| ledger.row_of(&id));
+        let proof = row.and_then(|r| r.proof());
+        match (row, proof) {
+            (Some(row), Some(proof))
+                if roots.iter().any(|r| under(&card, r)) && recopyable(&ledger, row) =>
+            {
+                let bytes = fs::metadata(&card).map(|m| m.len()).unwrap_or(0);
+                jobs.push((card, local_copy(cfg, row), proof, bytes));
+            }
+            _ => left.push(format!(
+                "{}: not a clip reel can copy again",
+                base_of(&card)
+            )),
+        }
+    }
+
+    let total: u64 = jobs.iter().map(|j| j.3).sum();
+    let count = jobs.len();
+    let mut copied = 0usize;
+    let mut bytes = 0u64;
+    for (i, (card, local, proof, size)) in jobs.iter().enumerate() {
+        let file = base_of(card);
+        let res = copy_clip(card, local, &cfg.lib, Some(proof), |done, checking| {
+            on(ImportProgress {
+                file: file.clone(),
+                file_index: i + 1,
+                file_count: count,
+                bytes_done: done,
+                bytes_total: *size,
+                copied_bytes: bytes + done,
+                total_bytes: total,
+                checking,
+            })
+        });
+        match res {
+            Ok(_) => {
+                copied += 1;
+                bytes += size;
+            }
+            Err(e) => left.push(format!("{file}: {e}")),
+        }
+    }
+    crate::log::event(
+        crate::log::Level::Info,
+        "engine",
+        "recopy from card",
+        Some(serde_json::json!({ "copied": copied, "bytes": bytes, "left": left })),
+    );
+    Ok(RecopyResult {
+        copied,
+        bytes,
+        left,
     })
 }
 
@@ -285,20 +489,34 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
     // same camera — so swapping cards at the dialog would otherwise delete
     // never-imported footage off the new one. `clear_discarded` already re-derives
     // the content id before each delete; this is the same rule, against the ledger.
+    // A row without a hash has never had its copy compared with the card, and the
+    // content check itself is planning's, so commit refuses such a row outright,
+    // and any file the last plan's memo does not vouch for as it is now.
     let ledger = Ledger::load(&cfg.ledger_path());
+    let memo_text = fs::read_to_string(plan_memo(cfg)).unwrap_or_default();
+    let memo: HashMap<&str, (&str, &str)> = memo_text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            Some((f.next()?, (f.next()?, f.next()?)))
+        })
+        .collect();
     let verified = |p: &Path| -> bool {
         let Ok(fid) = fileid_of(p) else { return false };
+        let Some(&(planned_fid, planned_stamp)) = p.to_str().and_then(|s| memo.get(s)) else {
+            return false;
+        };
         let Some(row) = ledger.row_of(&fid) else {
             return false;
         };
-        let localf = cfg
-            .lib
-            .join(&row.trip)
-            .join(&row.person)
-            .join(&row.camera)
-            .join(&row.base);
-        fs::metadata(&localf).map(|m| m.len()).ok() == fs::metadata(p).map(|m| m.len()).ok()
+        if fid != planned_fid || row.proof().is_none() {
+            return false;
+        }
+        let localf = local_copy(cfg, row);
+        stamp(&localf).as_deref() == Some(planned_stamp)
+            && fs::metadata(&localf).map(|m| m.len()).ok() == fs::metadata(p).map(|m| m.len()).ok()
     };
+    let planned = |p: &Path| p.to_str().is_some_and(|s| memo.contains_key(s));
     // Panorama source frames are raw stock the ledger never holds — they ride their
     // stitched photo's fate, so re-derive which sequences are still safe from the
     // photos that just passed above, exactly as `plan_reclaim` does.
@@ -315,7 +533,7 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
             continue; // never delete anything that isn't on the card
         }
         let safe = if is_pano_frame(p) {
-            seq_of_pano_frame(p).is_some_and(|s| safe_seqs.contains(&s))
+            planned(p) && seq_of_pano_frame(p).is_some_and(|s| safe_seqs.contains(&s))
         } else {
             verified(p)
         };
@@ -331,6 +549,8 @@ pub fn commit_reclaim(cfg: &Config, files: &[String]) -> Result<ReclaimResult, S
             }
         }
     }
+    // A plan is good for one commit.
+    let _ = fs::remove_file(plan_memo(cfg));
     // Tidy up directories we just emptied — a panorama's `<seq>/` source folder,
     // and its `PANORAMA/` parent once that folder held the last one. `remove_dir`
     // only removes an empty directory, so this never touches a folder with files

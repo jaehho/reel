@@ -9,6 +9,8 @@ license.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = "0.10"
+# Whole-file hash proving a local copy holds the card's bytes before a wipe.
+blake3 = "1.8"
 hex = "0.4"
 walkdir = "2"
 # SIGINT a running rclone so Stop lands between files, not mid-transfer.
