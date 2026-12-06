@@ -2314,6 +2314,94 @@ fn share_refuses_a_file_two_ledger_rows_record() {
     );
 }
 
+/// That state in `bali`, Shared before the second import, with the card cleared
+/// of the first clip. Returns the first clip's bytes and content id.
+fn two_rows_on_one_file_in_shared_bali(c: &Config, card: &Path) -> (Vec<u8>, String) {
+    touch(card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(card).unwrap();
+    let first_id = fileid_of(card).unwrap();
+    reel_core::import_window(c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(c, "bali", |_| {}).expect("share ok");
+    reformat_with_a_new_clip(card);
+    import_over_the_same_name(c, card, "bali", "gopro");
+    (first, first_id)
+}
+
+/// Move carried the first ledger row on the path, the lost clip's, onto the file,
+/// which leaves one row per path: Share's refusal then found nothing, and the
+/// next Share pushed the second clip over the first's only copy.
+#[test]
+fn move_refuses_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows move test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, first_id) = two_rows_on_one_file_in_shared_bali(&c, &card);
+
+    let doubled = lib.join("bali/jaeho/gopro/GX010001.MP4");
+    let err = reel_core::move_clips(&c, &[doubled.display().to_string()], "java").unwrap_err();
+    assert!(
+        err.contains("bali/jaeho/gopro/GX010001.MP4")
+            && err.contains(&first_id)
+            && err.contains("Don't Share"),
+        "the refusal names the file, the clip it doesn't hold, and what to do: {err}"
+    );
+    assert!(doubled.is_file(), "nothing moved");
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err());
+    assert!(reel_core::push_trip(&c, "java", |_| {}).is_err());
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+}
+
+/// Merge goes through Move, so it had the same way around Share's refusal.
+#[test]
+fn merge_refuses_a_trip_with_a_file_two_ledger_rows_record() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping two-rows merge test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(&state).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    let mut c = cfg(&lib, &state, Some(dcim));
+    c.remote = cloud.display().to_string();
+    let (first, first_id) = two_rows_on_one_file_in_shared_bali(&c, &card);
+    let java = lib.join("java");
+    touch(&java.join("jaeho/dji/DJI_0009.MP4"), 0x33, 1_000, FIRST);
+    fs::write(java.join(".reel"), "reel project\n").unwrap();
+
+    let err = reel_core::merge_trips(&c, "bali", "java").unwrap_err();
+    assert!(
+        err.contains(&first_id) && err.contains("Don't Share"),
+        "{err}"
+    );
+    assert!(
+        lib.join("bali/jaeho/gopro/GX010001.MP4").is_file(),
+        "nothing moved"
+    );
+    reel_core::push_trip(&c, "java", |_| {}).expect("java has nothing doubled");
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err());
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the first clip's cloud copy is untouched"
+    );
+}
+
 /// The way out of that state that Share's refusal gives: delete the row of the
 /// clip the file doesn't hold, then import its card again. Importing the card
 /// alone skips the clip, whose content id the trip still records.

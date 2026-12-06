@@ -51,6 +51,16 @@ fn cloud_args(lead: &[&str], src: &Path, dest: &str) -> Vec<OsString> {
 /// that same name, which a Share would replace with the file. `None` when every
 /// file is one clip's.
 pub(crate) fn doubled_paths(cfg: &Config, trip: &str) -> Option<String> {
+    doubled_among(cfg, trip, |_| true)
+}
+
+/// [`doubled_paths`] for only the files whose trip-relative path (`row_rel`)
+/// `pick` accepts: a Move checks the clips it was given.
+pub(crate) fn doubled_among(
+    cfg: &Config,
+    trip: &str,
+    pick: impl Fn(&str) -> bool,
+) -> Option<String> {
     let ledger = Ledger::load(&cfg.ledger_path());
     let dir = cfg.lib.join(trip);
     let mut by_rel: BTreeMap<String, Vec<&LedgerRow>> = BTreeMap::new();
@@ -59,10 +69,10 @@ pub(crate) fn doubled_paths(cfg: &Config, trip: &str) -> Option<String> {
         .iter()
         .filter(|r| r.trip == trip && r.person == cfg.user)
     {
-        by_rel
-            .entry(row_rel(&r.person, &r.camera, &r.base))
-            .or_default()
-            .push(r);
+        let rel = row_rel(&r.person, &r.camera, &r.base);
+        if pick(&rel) {
+            by_rel.entry(rel).or_default().push(r);
+        }
     }
     let found: Vec<String> = by_rel
         .iter()
@@ -88,10 +98,11 @@ pub(crate) fn doubled_paths(cfg: &Config, trip: &str) -> Option<String> {
     (!found.is_empty()).then(|| found.join("; "))
 }
 
-/// What to do about [`doubled_paths`], for Share's and Archive's refusals.
+/// What to do about [`doubled_paths`], for the refusals of Share, Archive, the
+/// card reclaim and Move.
 pub(crate) fn doubled_paths_advice(cfg: &Config, trip: &str) -> String {
     format!(
-        "Don't Share or Archive '{trip}' until it is mended: delete each named row from {}, \
+        "Don't Share, Archive, Move or merge '{trip}' until it is mended: delete each named row from {}, \
          then import that clip's card again, and the clip lands under a numbered name. \
          If its card was cleared, the cloud's copy under that name is its only one: \
          leave the trip unshared and see the README",

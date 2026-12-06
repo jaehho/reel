@@ -33,7 +33,7 @@ use crate::store::{forget_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp
 use crate::sync::rel_of;
 use crate::trips::{set_trip_meta, trip_meta};
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -452,6 +452,23 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
         });
     }
 
+    // A file two ledger rows record holds only one of their clips. Moving it would
+    // carry the first row, maybe the other clip's, and leave one row per path,
+    // which hides the state from Share's refusal while the other clip's cloud copy
+    // is still the one the next Share replaces.
+    let mut by_trip: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+    for p in &plans {
+        by_trip.entry(&p.src_trip).or_default().insert(&p.rel);
+    }
+    for (trip, rels) in &by_trip {
+        if let Some(doubled) = crate::push::doubled_among(cfg, trip, |r| rels.contains(r)) {
+            return Err(format!(
+                "Move stopped before it could carry one clip's row onto another's file: {doubled}. {}; nothing moved",
+                crate::push::doubled_paths_advice(cfg, trip)
+            ));
+        }
+    }
+
     if plans.is_empty() {
         return Ok(MoveResult {
             dest: dest.to_string(),
@@ -469,7 +486,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
     // ledger rows to repoint. Applied after the loop, not during: `relocate_beside`
     // falls back to a full copy across devices, and holding the ledger across that
     // would let a concurrent import's rows disappear under us.
-    let mut repoint: Vec<(String, String, String)> = Vec::new();
+    let mut repoint: Vec<(String, String, String, &Path)> = Vec::new();
     let mut moved = 0usize;
     let mut clips = 0usize;
     let mut renamed: Vec<String> = Vec::new();
@@ -501,7 +518,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
             renamed.push(new_base.clone());
         }
         // ledger: repoint this clip's owner to the destination trip (applied below).
-        repoint.push((p.src_trip.clone(), p.rel.clone(), new_base));
+        repoint.push((p.src_trip.clone(), p.rel.clone(), new_base, &p.master_dst));
         migrations
             .entry(p.src_dir.clone())
             .or_default()
@@ -510,12 +527,27 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
         moved_plans.push(p);
     }
     Ledger::update(&cfg.ledger_path(), |l| {
-        for (src_trip, rel, new_base) in &repoint {
-            if let Some(row) = l
-                .rows
-                .iter_mut()
-                .find(|r| &r.trip == src_trip && rel == &row_rel(&r.person, &r.camera, &r.base))
-            {
+        for (src_trip, rel, new_base, landed) in &repoint {
+            let at: Vec<usize> = (0..l.rows.len())
+                .filter(|&i| {
+                    let r = &l.rows[i];
+                    &r.trip == src_trip && rel == &row_rel(&r.person, &r.camera, &r.base)
+                })
+                .collect();
+            // Two rows on one path are refused above; should a concurrent import add
+            // one after that check, carry the row of the clip the file holds.
+            let pick = match at.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                several => {
+                    let held = fileid_of(landed).ok();
+                    several
+                        .iter()
+                        .copied()
+                        .find(|&i| Some(&l.rows[i].id) == held.as_ref())
+                }
+            };
+            if let Some(row) = pick.map(|i| &mut l.rows[i]) {
                 row.trip = dest.to_string();
                 row.base = new_base.clone();
             }
