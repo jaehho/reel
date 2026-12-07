@@ -54,15 +54,47 @@ const IMMUTABLE_REFUSED: &str = "immutable file modified";
 const IMMUTABLE_SAME_BYTES: &str = "Timestamp mismatch between immutable objects";
 
 /// Share's refusal for `names`, your files (relative to `src`, `<trip>/<you>`)
-/// whose name the cloud holds for a different file at `dest`. A file this
-/// computer's baseline records under that name at your file's size is one it
-/// shared itself, and the likely story is a bad copy of the same clip.
-fn already_in_cloud(cfg: &Config, trip: &str, src: &Path, dest: &str, names: &[String]) -> String {
+/// whose name the cloud holds for a different file at `dest`. When this computer's
+/// baseline records that name at your file's size, this computer shared it, and
+/// when the cloud's file is also the same clip as yours by content id (its size and
+/// first and last 4 MiB), the two differ only inside: a bad copy that Copy again
+/// mended on your side, likely. Anything else may be another clip's only copy,
+/// even at your file's size: an older build's Move could leave a file under
+/// another clip's name, with that clip in the cloud (#62). Reading the cloud's ids
+/// takes up to 8 MiB a file, so each shows as a Verify step.
+fn already_in_cloud(
+    cfg: &Config,
+    trip: &str,
+    src: &Path,
+    dest: &str,
+    names: &[String],
+    on: &mut impl FnMut(PushProgress),
+) -> String {
     let base = FileSet::load(&cfg.base_path(trip));
-    let (ours, others): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| {
-        let size = std::fs::metadata(src.join(n)).map(|m| m.len()).ok();
-        size.is_some() && base.get(&format!("{}/{n}", cfg.user)) == size
-    });
+    let mut ours = Vec::new();
+    let mut others = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        on(PushProgress {
+            phase: PushPhase::Verify,
+            file: n.rsplit('/').next().unwrap_or(n).to_string(),
+            done: i as u64,
+            total: names.len() as u64,
+            speed: 0,
+            eta: -1,
+        });
+        let file = src.join(n);
+        let size = std::fs::metadata(&file).map(|m| m.len()).ok();
+        let same_clip = || {
+            fileid_of(&file)
+                .ok()
+                .is_some_and(|id| rclone::fileid_at(&format!("{dest}/{n}")) == Some(id))
+        };
+        if size.is_some() && base.get(&format!("{}/{n}", cfg.user)) == size && same_clip() {
+            ours.push(n);
+        } else {
+            others.push(n);
+        }
+    }
     let named = |v: &[&String]| {
         v.iter()
             .map(|n| format!("{trip}/{}/{n}", cfg.user))
@@ -270,7 +302,7 @@ pub fn push_trip(
     // sizes alone, so any other refusal stops the Share here.
     let unproven: Vec<String> = refused.difference(&same_bytes).cloned().collect();
     if !unproven.is_empty() {
-        return Err(already_in_cloud(cfg, trip, &src, &dest, &unproven));
+        return Err(already_in_cloud(cfg, trip, &src, &dest, &unproven, &mut on));
     }
     if !copied && refused.is_empty() {
         return Err(
@@ -324,7 +356,7 @@ pub fn push_trip(
     let _ = std::fs::remove_file(&differ_list);
     let verified = verified?;
     if !differ.is_empty() {
-        return Err(already_in_cloud(cfg, trip, &src, &dest, &differ));
+        return Err(already_in_cloud(cfg, trip, &src, &dest, &differ, &mut on));
     }
     if !verified {
         return Err(
