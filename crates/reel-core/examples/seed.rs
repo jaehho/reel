@@ -1,18 +1,23 @@
 //! Fixture footage for `scripts/dev seed`: a card with two capture sessions of
 //! stand-in clips (bytes, not video), the first imported into `bali` and shared
 //! to the dev cloud. With `--unproven`, the hashes that import recorded are
-//! dropped, as for clips imported before imports hashed. Reads its folders from
+//! dropped, as for clips imported before imports hashed; with `--archived`, the
+//! trip is archived after it is shared. Reads its folders from
 //! the environment the way the app does, and refuses to run unless every one of
 //! them is inside `REEL_DEV`, which `scripts/dev` sets, so it never writes into a
 //! real library, ledger, card or cloud.
 //!
 //! `REEL_SEED_MB` sets each clip's size (default 32); larger clips keep the
-//! reclaim's Matching stage on screen long enough to see.
+//! reclaim's Matching stage on screen long enough to see. With ffmpeg installed,
+//! each clip starts with a second of ffmpeg's test pattern in a hue of its own, so
+//! covers and posters show; the rest of the clip is padding.
 
 use reel_core::config::Config;
 use reel_core::ledger::Ledger;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Capture times: three clips a minute apart, then two the next day, which the
@@ -31,6 +36,7 @@ fn main() -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or("run this through scripts/dev seed")?;
     let unproven = std::env::args().any(|a| a == "--unproven");
+    let archived = std::env::args().any(|a| a == "--archived");
     let mb: usize = std::env::var("REEL_SEED_MB")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -57,13 +63,19 @@ fn main() -> Result<(), String> {
         CLIPS.len()
     );
     fs::create_dir_all(&card).map_err(|e| e.to_string())?;
-    for (name, at, fill) in CLIPS {
+    for (i, (name, at, fill)) in CLIPS.into_iter().enumerate() {
         let path = card.join(name);
-        fs::write(&path, vec![fill; mb << 20]).map_err(|e| e.to_string())?;
-        File::options()
-            .write(true)
+        let hue = i * 360 / CLIPS.len();
+        if !test_pattern(&path, hue) {
+            fs::write(&path, b"").map_err(|e| e.to_string())?;
+        }
+        let mut f = File::options()
+            .append(true)
             .open(&path)
-            .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(at)))
+            .map_err(|e| e.to_string())?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+        f.write_all(&vec![fill; (mb << 20).saturating_sub(len)])
+            .and_then(|()| f.set_modified(UNIX_EPOCH + Duration::from_secs(at)))
             .map_err(|e| e.to_string())?;
     }
 
@@ -72,6 +84,10 @@ fn main() -> Result<(), String> {
     let r = reel_core::import_window(&cfg, "bali", start, end, |_| {})?;
     eprintln!("seed: sharing bali to the dev cloud");
     reel_core::push_trip(&cfg, "bali", |_| {})?;
+    if archived {
+        eprintln!("seed: archiving bali");
+        reel_core::commit_archive(&cfg, "bali", |_| {})?;
+    }
     if unproven {
         Ledger::update(&cfg.ledger_path(), |l| {
             for row in &mut l.rows {
@@ -81,9 +97,10 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
     println!(
-        "seeded: {} clips of {mb} MiB on the card, {} imported into bali and shared{}",
+        "seeded: {} clips of {mb} MiB on the card, {} imported into bali and shared{}{}",
         CLIPS.len(),
         r.copied,
+        if archived { ", bali archived" } else { "" },
         if unproven {
             ", their hashes dropped"
         } else {
@@ -91,4 +108,25 @@ fn main() -> Result<(), String> {
         }
     );
     Ok(())
+}
+
+/// A second of ffmpeg's test pattern, turned `hue` degrees, written to `path`;
+/// false when ffmpeg is missing or fails. `+faststart` puts the index first, so
+/// the padding the caller appends after it doesn't stop a frame from decoding.
+fn test_pattern(path: &Path, hue: usize) -> bool {
+    Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=1:size=320x180:rate=5")
+        .args([
+            "-vf",
+            &format!("hue=h={hue}"),
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
