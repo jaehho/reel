@@ -128,16 +128,17 @@ pub fn scan_card(cfg: &Config) -> Option<CardInfo> {
             // A tombstoned capture is trash the user already deleted: no owner, so
             // it reads "discarded" rather than "new" or "imported in <trip>".
             let discarded = id.as_deref().map(|i| tombs.contains(i)).unwrap_or(false);
-            let owner = if discarded {
+            let row = if discarded {
                 None
             } else {
-                id.as_deref().and_then(|i| ledger.trip_of(i))
+                id.as_deref().and_then(|i| ledger.row_of(i))
             };
             ClipRec {
                 at: *ep,
                 bytes,
                 photo: is_photo(p),
-                owner,
+                owner: row.map(|r| r.trip.clone()),
+                proven: row.is_some_and(|r| r.proof().is_some()),
                 discarded,
                 clip: ClipRef {
                     path: p.display().to_string(),
@@ -150,17 +151,20 @@ pub fn scan_card(cfg: &Config) -> Option<CardInfo> {
 
     let mut sessions = cluster_sessions(&recs, cfg.session_gap);
 
-    // Safe to clear = every owning trip has its footage provably in the cloud.
-    // Uses the sync baseline (falling back to the `.reel share=` flag for trips
-    // shared before that existed), so a post-share import correctly flips its
-    // trip out of "safe" — the raw isn't up there yet.
+    // Safe to clear = every owning trip has its footage provably in the cloud, and
+    // every capture's copy was proven to hold its bytes. The cloud side uses the
+    // sync baseline (falling back to the `.reel share=` flag for trips shared
+    // before that existed), so a post-share import correctly flips its trip out of
+    // "safe" — the raw isn't up there yet. The proof is the hash its ledger row
+    // records; the reclaim re-hashes the copy before it deletes anything.
     let in_cloud = crate::sync::trips_in_cloud(cfg);
     for s in &mut sessions {
-        s.safe = s.imported
+        s.in_cloud = s.imported
             && !s.owners.is_empty()
             && s.owners
                 .iter()
                 .all(|o| in_cloud.get(o).copied().unwrap_or(false));
+        s.safe = s.in_cloud && s.unproven == 0;
     }
 
     let photos = recs.iter().filter(|r| r.photo).count();

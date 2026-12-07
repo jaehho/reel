@@ -434,7 +434,12 @@ pub struct Session {
     pub discarded: usize,
     /// A few frames spread across the session, for a contact strip.
     pub strip: Vec<ClipRef>,
-    /// Imported into a trip that's verified in the cloud → safe to clear the card.
+    /// Imported captures whose ledger row records no hash: no copy of theirs has
+    /// been proven to hold the card's bytes yet. A reclaim compares them.
+    pub unproven: usize,
+    /// Imported into trips whose footage is verified in the cloud.
+    pub in_cloud: bool,
+    /// In the cloud, and every capture's copy proven → safe to clear the card.
     pub safe: bool,
 }
 

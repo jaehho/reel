@@ -12,6 +12,8 @@ pub struct ClipRec {
     pub photo: bool,
     pub owner: Option<String>,
     pub discarded: bool,
+    /// Its ledger row records the hash its copy was proven to hold.
+    pub proven: bool,
     pub clip: ClipRef,
 }
 
@@ -36,6 +38,7 @@ pub fn cluster_sessions(caps: &[ClipRec], gap: i64) -> Vec<Session> {
         let mut owners: Vec<String> = Vec::new();
         let mut owned = 0usize;
         let mut discarded = 0usize;
+        let mut unproven = 0usize;
         let mut photos = 0usize;
         for r in slice {
             if r.photo {
@@ -45,6 +48,9 @@ pub fn cluster_sessions(caps: &[ClipRec], gap: i64) -> Vec<Session> {
                 discarded += 1;
             } else if let Some(o) = &r.owner {
                 owned += 1;
+                if !r.proven {
+                    unproven += 1;
+                }
                 if !owners.contains(o) {
                     owners.push(o.clone());
                 }
@@ -67,7 +73,10 @@ pub fn cluster_sessions(caps: &[ClipRec], gap: i64) -> Vec<Session> {
             new_captures: captures - owned - discarded,
             discarded,
             strip: contact_strip(slice, STRIP_MAX),
-            safe: false, // filled in by the caller once trip share state is known
+            unproven,
+            // Both filled in by the caller once trip share state is known.
+            in_cloud: false,
+            safe: false,
         });
         i = j + 1;
     }

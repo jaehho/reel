@@ -101,6 +101,7 @@ fn clusters_on_the_gap() {
         photo: false,
         owner: owner.map(|s| s.to_string()),
         discarded: false,
+        proven: true,
         clip: ClipRef {
             path: format!("c{at}.mp4"),
             fileid: format!("id{at}"),
@@ -131,6 +132,7 @@ fn photos_cluster_with_videos_by_time() {
         photo,
         owner: owner.map(|s| s.to_string()),
         discarded: false,
+        proven: true,
         clip: ClipRef {
             path: format!("c{at}.{}", if photo { "jpg" } else { "mp4" }),
             fileid: format!("id{at}"),
@@ -692,20 +694,25 @@ fn shared_owner_makes_a_card_session_safe() {
     fs::create_dir_all(&owner).unwrap();
     fs::write(owner.join(".reel"), "reel project\nshare=shared\n").unwrap();
 
-    // Its sole clip is already imported there.
+    // Its sole clip is already imported there, from before imports hashed.
     let id = fileid_of(&dcim.join("DJI_0001.MP4")).unwrap();
-    fs::write(
-        c.ledger_path(),
-        format!("{id}\tha-giang\tjaeho\tdji\tDJI_0001.MP4\t9000000\t1700000000\tx\n"),
-    )
-    .unwrap();
+    let row = format!("{id}\tha-giang\tjaeho\tdji\tDJI_0001.MP4\t9000000\t1700000000\tx");
+    fs::write(c.ledger_path(), format!("{row}\n")).unwrap();
 
     let card = scan_card(&c).expect("a card is present");
     assert_eq!(card.sessions.len(), 1);
-    assert_eq!(card.sessions[0].new_captures, 0, "already imported");
+    let s = &card.sessions[0];
+    assert_eq!(s.new_captures, 0, "already imported");
+    assert!(s.in_cloud, "owner trip is shared");
+    assert_eq!(s.unproven, 1);
+    assert!(!s.safe, "no hash proves the copy yet → not safe to clear");
+
+    // Once a hash proves its copy, as an import or a reclaim records one.
+    let proof = blake3::hash(&fs::read(dcim.join("DJI_0001.MP4")).unwrap()).to_hex();
+    fs::write(c.ledger_path(), format!("{row}\t{proof}\n")).unwrap();
     assert!(
-        card.sessions[0].safe,
-        "owner trip is shared → safe to clear the card"
+        scan_card(&c).unwrap().sessions[0].safe,
+        "owner trip is shared and the copy proven → safe to clear the card"
     );
 }
 

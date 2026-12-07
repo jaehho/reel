@@ -404,6 +404,14 @@ function sessionStatus(s) {
         action: "Clear →",
         act: "clear",
       };
+    // Shared, but some copy has no recorded hash yet: Clear compares it with
+    // the card before it deletes anything.
+    if (s.inCloud)
+      return {
+        chips: [{ cls: "owned", text: where }, ...disc, { cls: "warn", text: "⚠ Clear checks copies first" }],
+        action: "Clear →",
+        act: "clear",
+      };
     return {
       chips: [{ cls: "owned", text: where }, ...disc, { cls: "warn", text: "⚠ Share to clear" }],
       action: "Share →",
@@ -534,11 +542,21 @@ function renderCard(card) {
 
   const newCount = card.sessions.filter((s) => s.newCaptures > 0).length;
   const safeCount = card.sessions.filter((s) => s.safe).length;
+  const sharedCount = card.sessions.filter((s) => s.inCloud).length;
   const safety = el("div", "card-safety");
   safety.append(el("span", "dot"));
-  if (newCount === 0 && safeCount === card.sessions.length && card.sessions.length) {
+  if (newCount === 0 && sharedCount === card.sessions.length && card.sessions.length) {
     safety.classList.add("all-safe");
-    safety.append(el("span", null, "Every clip is shared — safe to reclaim this card."));
+    const unproven = card.sessions.reduce((a, s) => a + s.unproven, 0);
+    safety.append(
+      el(
+        "span",
+        null,
+        unproven
+          ? `Every clip is shared. Reclaiming compares ${plural(unproven, "clip")} with the card first.`
+          : "Every clip is shared — safe to reclaim this card."
+      )
+    );
     const reclaim = el("button", "btn small ghost reclaim", "Reclaim card →");
     reclaim.type = "button";
     reclaim.onclick = () => openWipe({ window: null, label: "every session on this card" });
@@ -549,9 +567,11 @@ function renderCard(card) {
     if (safeCount) parts.push(`${safeCount} safe to clear`);
     const stuck = card.sessions.filter((s) => {
       const c = sessionCounts(s);
-      return c.total > 0 && c.newN === 0 && c.disc < c.total && !s.safe;
+      return c.total > 0 && c.newN === 0 && c.disc < c.total && !s.inCloud;
     }).length;
     if (stuck) parts.push(`${stuck} imported, not shared`);
+    const unchecked = sharedCount - safeCount;
+    if (unchecked) parts.push(`${unchecked} to check before clearing`);
     const disc = card.sessions.reduce((a, s) => a + sessionCounts(s).disc, 0);
     if (disc) parts.push(`${disc} discarded`);
     if (newCount) safety.classList.add("has-new");
