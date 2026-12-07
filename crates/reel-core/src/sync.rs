@@ -28,7 +28,7 @@ use crate::store::{
     load_cloud_cache, now_epoch, save_cloud_cache, CloudCache, FileSet, Pending, PendingOp,
 };
 use crate::trips::{reads_archived, trip_dirs, trip_meta};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Cloud-relative path for a master under `trip_dir` (`person/…/base`), or `None`
@@ -364,11 +364,25 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
     // A queued rename/purge means this footage is already in the cloud (under the
     // old name); don't offer to re-upload or pull it — the reconcile replays the
     // move first.
+    // What it does count is what the card and an archived trip's footage count, so
+    // the Restore they open has the clips to offer: the listing under the new name
+    // is empty until the rename replays, and the reconcile replays it first.
     if migrating {
         ts.to_push.clear();
         ts.to_pull.clear();
         ts.deleted_local.clear();
         ts.conflicts.clear();
+        let dir = cfg.lib.join(trip);
+        ts.cloud_only = cloud_only_items(
+            cfg,
+            trip,
+            &l,
+            &b,
+            &load_cloud_cache(&cfg.cloud_cache_path(trip)),
+            &pending,
+            &Ledger::load(&cfg.ledger_path()),
+            reads_archived(&dir, masters_in(&dir).len()),
+        );
     }
 
     ts.in_sync = ts.to_push.is_empty()
@@ -418,9 +432,10 @@ pub(crate) fn your_cloud_set(cfg: &Config, trip: &str, local: &FileSet) -> FileS
 /// cloud listing decides when there is one and no queued rename or purge has left
 /// it describing the old name. Without it the baseline does, a network-free
 /// estimate that lets an archived trip read "☁ N in cloud" before any refresh.
-/// With no baseline file either (a trip archived by the old script, or a state
+/// With no baseline rows either (a trip archived by the old script, or a state
 /// folder lost since), an archived trip's own ledger rows whose files aren't here
-/// do, since archive frees only what it verified in the cloud.
+/// do, since archive frees only what it verified in the cloud; two rows that
+/// record one file are one clip.
 #[allow(clippy::too_many_arguments)]
 fn cloud_only_items(
     cfg: &Config,
@@ -436,7 +451,7 @@ fn cloud_only_items(
         let skip = pending_move_rels(pending, trip);
         return classify(&cfg.user, l, b, &c.files, &skip).cloud_only;
     }
-    if cfg.base_path(trip).exists() {
+    if !b.files.is_empty() {
         return b
             .files
             .iter()
@@ -447,13 +462,15 @@ fn cloud_only_items(
     if !archived {
         return Vec::new();
     }
-    ledger
+    let rows: BTreeMap<String, &LedgerRow> = ledger
         .rows
         .iter()
         .filter(|r| r.trip == trip)
         .map(|r| (row_rel(&r.person, &r.camera, &r.base), r))
         .filter(|(rel, _)| !l.contains(rel))
-        .map(|(rel, r)| item(&rel, r.bytes.parse().unwrap_or(0), r.person == cfg.user))
+        .collect();
+    rows.iter()
+        .map(|(rel, r)| item(rel, r.bytes.parse().unwrap_or(0), r.person == cfg.user))
         .collect()
 }
 

@@ -2400,6 +2400,50 @@ fn an_archived_trip_with_no_sync_records_lists_the_clips_its_ledger_knows() {
     assert_eq!(card_in_cloud(&c, "bali"), 1);
 }
 
+/// An archived trip renamed offline: until the rename replays, its footage is in
+/// the cloud under the old name. The card, the trip's footage and the Sync panel
+/// that Restore opens must count it alike, or Restore opens a panel with nothing
+/// to restore.
+#[test]
+fn an_archived_trip_renamed_offline_offers_restore_where_it_lists_its_clips() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping renamed archive test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    let mut c_off = c.clone();
+    c_off.remote = "reel_absent_remote_z:cloud".into();
+    reel_core::rename_trip(&c_off, "bali", "flores").expect("rename queued offline");
+
+    assert_eq!(card_in_cloud(&c, "flores"), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "flores").unwrap().len(), 1);
+    for refresh in [false, true] {
+        let s = reel_core::sync_status(&c, "flores", refresh).unwrap();
+        assert_eq!(
+            s.cloud_only.len(),
+            1,
+            "Sync offers it back (refresh {refresh})"
+        );
+    }
+}
+
+/// A baseline file left empty (a prune of a trip archived by the old script) is
+/// no record of the cloud either; the ledger still knows what archive freed.
+#[test]
+fn an_archived_trip_with_an_empty_baseline_lists_the_clips_its_ledger_knows() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping empty baseline test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    fs::write(c.base_path("bali"), "").unwrap();
+    let _ = fs::remove_file(c.cloud_cache_path("bali"));
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(card_in_cloud(&c, "bali"), 1);
+}
+
 /// Archive keeps a poster of each clip it frees, so the trip's footage can be
 /// looked through afterwards, whether or not a view had drawn it before.
 #[test]
