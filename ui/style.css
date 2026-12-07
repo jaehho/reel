@@ -1146,6 +1146,15 @@ main {
   font-weight: 600;
   flex: none;
 }
+/* the counts under a bar whose stage line needs the whole width: the reclaim's
+   clips, bytes, rate and time left */
+.imp-count {
+  color: var(--muted);
+  font-size: 12px;
+}
+.imp-count:empty {
+  display: none;
+}
 .bar {
   height: 7px;
   border-radius: 999px;
