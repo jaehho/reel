@@ -2371,7 +2371,7 @@ async function loadClip(i, seekTo = null, dir = 0) {
   // transport/edit chrome (see style.css).
   $("#player").classList.toggle("photo", !!c.photo);
   if (c.photo) {
-    showPhoto(c, i);
+    showPhoto(c, i, dir);
     return;
   }
   hidePhoto();
@@ -2426,7 +2426,8 @@ async function loadClip(i, seekTo = null, dir = 0) {
 // Show a photo on the stage instead of the video. Detaches the video so its
 // buffering/timers don't run behind the image, and lets the loopback server hand
 // over the bytes (the same path <video> uses; WebKit shows the image inline).
-function showPhoto(c, i) {
+function showPhoto(c, i, dir) {
+  stopDwell(); // the photo before this one's time must not run out on this one
   stopLoading();
   clearTimeout(P.loadT);
   clearTimeout(P.loadTimeout);
@@ -2437,10 +2438,15 @@ function showPhoto(c, i) {
   video.load();
   hideStageOverlay();
   photoEl.onload = () => {
-    if (P.open && P.i === i) startDwell();
+    if (P.open && curClip() === c) startDwell();
   };
+  // Stepping and the slideshow pass a photo that won't load, as they pass a clip
+  // that won't play; picking it shows why.
   photoEl.onerror = () => {
-    if (P.open && P.i === i) showStageError(`“${c.name}” won't load.`);
+    if (!P.open || curClip() !== c) return;
+    const next = dir ? nextPlayable(i + dir, dir) : -1;
+    if (next >= 0) return loadClip(next, null, dir);
+    showStageError(`“${c.name}” won't load.`);
   };
   photoEl.src = clipUrl(c.play);
   photoEl.hidden = false;
@@ -2467,10 +2473,18 @@ function startDwell() {
   void dwellFill.offsetWidth; // restart the fill from empty
   dwellFill.classList.add("run");
   resumeDwell();
+  if (Z.scale > 1.001) pauseDwell(); // zoomed in while it loaded
 }
+// A photo whose time runs out while a dialog or menu is over it, or while the
+// window is hidden, stays and reads Paused: moving on behind them would change
+// which clip the menu's Delete acts on, and mark photos nobody saw as reviewed.
 function resumeDwell() {
   dwell.since = performance.now();
   dwell.timer = setTimeout(() => {
+    if (document.hidden || openMenuEl || document.querySelector("dialog[open]")) {
+      pauseDwell();
+      return;
+    }
     stopDwell();
     playOn();
   }, dwell.left);
@@ -3377,7 +3391,7 @@ function showStageError(text) {
   o.innerHTML = "";
   o.append(el("div", "stage-msg", text));
   const c = curClip();
-  if (c) {
+  if (c && !c.photo) {
     const b = el("button", "btn small", "Build a proxy");
     b.type = "button";
     b.onclick = () => prepareThenPlay(c, null);
@@ -3816,6 +3830,7 @@ document.addEventListener("keydown", (e) => {
   if (curClip()?.photo && "iohuexsm".includes(e.key)) return;
   if (curClip()?.photo && (e.key === " " || e.key === "k")) {
     e.preventDefault();
+    if (e.repeat) return; // a held space would pause and resume on every repeat
     if (e.key === " ") toggleDwell();
     else pauseDwell();
     return;
