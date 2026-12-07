@@ -527,13 +527,25 @@ main {
 .archived .trip-grid {
   padding-bottom: 8px;
 }
-/* An archived card is a record, not a workspace: quieter, and its cover reads as
-   a memory of the footage rather than something to click into. */
+/* An archived card is a record, not a workspace: quieter, and its cover opens the
+   pictures the poster cache kept rather than a player (#17). */
 .trip.is-archived {
   box-shadow: none;
 }
 .trip.is-archived .cover-wrap {
   opacity: 0.62;
+  transition: opacity 0.2s var(--ease);
+}
+.cover-wrap.browsable {
+  cursor: pointer;
+}
+.trip.is-archived .cover-wrap.browsable:hover,
+.trip.is-archived .cover-wrap.browsable:focus-visible {
+  opacity: 1;
+}
+.cover-wrap.browsable:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
 }
 @media (prefers-reduced-motion: reduce) {
   .archived-caret {
@@ -2355,6 +2367,54 @@ body.org-dragging .org-lane {
 }
 
 /* ---- pull-from-cloud list ---- */
+/* An archived trip's footage (#17): a grid of the posters the cache kept, a day
+   heading across each day's first row. */
+.dialog.shelf {
+  width: min(820px, calc(100vw - 32px));
+}
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px 10px;
+  max-height: min(520px, calc(100vh - 230px));
+  overflow-y: auto;
+}
+.shelf-day {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.shelf-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.shelf-poster {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+.shelf-cap {
+  display: flex;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+.shelf-when {
+  color: var(--text);
+  flex: none;
+}
+.shelf-name {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .pull-list {
   display: flex;
   flex-direction: column;

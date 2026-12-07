@@ -801,9 +801,19 @@ function tripCard(t) {
     loadThumb(img, t.cover);
   }
   // An archived trip keeps its cover (the poster cache outlives the footage) but
-  // has nothing local to play — say so rather than leaving a dead tile.
+  // has nothing local to play, so its cover opens the pictures it kept (#17).
   if (t.masters === 0 && t.state === "archived") {
-    cover.title = `${t.name} is archived — bring its footage back to review it`;
+    cover.classList.add("browsable");
+    cover.setAttribute("role", "button");
+    cover.tabIndex = 0;
+    cover.title = `Look through ${t.name}'s footage — restore it to play`;
+    cover.onclick = () => openShelf(t);
+    cover.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openShelf(t);
+      }
+    };
   }
   // any trip with footage can be skimmed — the cover is the way in
   if (t.masters > 0) {
@@ -1870,6 +1880,63 @@ function openArchive(t) {
     commit: (channel) => invoke("commit_archive", { channel, trip: t.name }),
     done: (res) => `Archived ${res.trip} — freed ${fmtBytes(res.freed)} (clips kept)`,
   });
+}
+
+// ---- an archived trip's footage (#17) ----
+const shelfDlg = $("#shelf-dialog");
+let shelfGen = 0;
+$("#shelf-close").addEventListener("click", () => shelfDlg.close());
+
+async function openShelf(t) {
+  const gen = ++shelfGen;
+  $("#shelf-title").textContent = `${t.name} · archived`;
+  $("#shelf-meta").textContent = "";
+  $("#shelf-grid").innerHTML = "";
+  $("#shelf-error").hidden = true;
+  $("#shelf-restore").onclick = () => {
+    shelfDlg.close();
+    openSync(t, "restoreCloud");
+  };
+  shelfDlg.showModal();
+  let clips;
+  try {
+    clips = await invoke("cloud_clips", { trip: t.name });
+  } catch (e) {
+    if (gen !== shelfGen || !shelfDlg.open) return;
+    $("#shelf-error").textContent = String(e);
+    $("#shelf-error").hidden = false;
+    return;
+  }
+  if (gen !== shelfGen || !shelfDlg.open) return;
+  if (!clips.length) {
+    $("#shelf-meta").textContent = "No clip of this trip is listed in the cloud.";
+    return;
+  }
+  const bytes = clips.reduce((n, k) => n + k.bytes, 0);
+  $("#shelf-meta").textContent = `${plural(clips.length, "clip")} in the cloud · ${fmtBytes(
+    bytes
+  )}. These are the pictures this computer kept of them; restore the trip to play them.`;
+  const grid = $("#shelf-grid");
+  let day;
+  for (const k of clips) {
+    const d = k.captured ? fmtDay(new Date(k.captured * 1000)) : "Capture time unknown";
+    if (d !== day) grid.append(el("div", "shelf-day", (day = d)));
+    grid.append(shelfTile(k));
+  }
+}
+
+function shelfTile(k) {
+  const tile = el("figure", "shelf-tile");
+  tile.title = `${k.rel} · ${fmtBytes(k.bytes)}`;
+  const img = el("img", "shelf-poster");
+  img.alt = "";
+  tile.append(img);
+  loadThumb(img, { path: "", fileid: k.fileid });
+  const cap = el("figcaption", "shelf-cap");
+  if (k.captured) cap.append(el("span", "shelf-when tnum", fmtClock(new Date(k.captured * 1000))));
+  cap.append(el("span", "shelf-name", k.mine ? k.name : `${k.person} · ${k.name}`));
+  tile.append(cap);
+  return tile;
 }
 
 // ---- load ----
