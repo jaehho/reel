@@ -7,7 +7,10 @@
 //! only (the cameras' `.LRF`/`.LRV`/`.THM` proxies stay local), and refuses to
 //! mark a trip shared unless rclone's own `check` confirms every byte landed —
 //! the share state is what lets the UI call a card "safe to clear", so it must
-//! never be claimed without proof.
+//! never be claimed without proof. The upload never replaces a file already in
+//! the cloud: a different file under one of your names may be another clip's
+//! only copy, put there by another computer or before this one's records were
+//! reset (#61).
 
 use crate::config::Config;
 use crate::ledger::{Ledger, LedgerRow};
@@ -15,7 +18,7 @@ use crate::media::{fileid_of, masters_in};
 use crate::model::{PushPhase, PushProgress, PushResult};
 use crate::organize::row_rel;
 use crate::rclone;
-use crate::store::FileSet;
+use crate::store::{temp_sibling, FileSet};
 use crate::trips::set_trip_meta;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -149,6 +152,7 @@ pub fn push_trip(
         cloud_args(
             &[
                 "copy",
+                "--immutable",
                 "--transfers",
                 "2",
                 "--checkers",
@@ -184,26 +188,24 @@ pub fn push_trip(
             });
         },
     )?;
-    if !copied {
-        // A deliberate stop (#56): the files that landed are safe and resumable.
-        // Nothing is marked shared and the baseline is untouched — the next
-        // Share picks up where this left off. `files` counts what landed, so
-        // the caller can say "stopped after 14 of 31".
-        if crate::cancel::stopped() {
-            return Ok(PushResult {
-                trip: trip.to_string(),
-                files: landed,
-                bytes: 0,
-                uploaded,
-                stopped: true,
-            });
-        }
-        return Err(
-            "upload didn't finish — your local copies are safe; Share again to resume".into(),
-        );
+    // A deliberate stop (#56): the files that landed are safe and resumable.
+    // Nothing is marked shared and the baseline is untouched — the next Share
+    // picks up where this left off. `files` counts what landed, so the caller can
+    // say "stopped after 14 of 31".
+    if !copied && crate::cancel::stopped() {
+        return Ok(PushResult {
+            trip: trip.to_string(),
+            files: landed,
+            bytes: 0,
+            uploaded,
+            stopped: true,
+        });
     }
 
     // ---- verify every master is byte-present before claiming the trip shared ----
+    // This runs after a failed upload too: `--immutable` fails the upload on a
+    // cloud file it refused to replace, and only the check tells a different file
+    // there (named in `--differ`) from one whose bytes match yours.
     on(PushProgress {
         phase: PushPhase::Verify,
         file: String::new(),
@@ -212,17 +214,55 @@ pub fn push_trip(
         speed: 0,
         eta: -1,
     });
-    let verified = rclone::stream(cloud_args(&["check", "--one-way"], &src, &dest), |v| {
-        let s = &v["stats"];
-        on(PushProgress {
-            phase: PushPhase::Verify,
-            file: String::new(),
-            done: s["checks"].as_u64().unwrap_or(0),
-            total: s["totalChecks"].as_u64().unwrap_or(0),
-            speed: 0,
-            eta: -1,
-        });
-    })?;
+    std::fs::create_dir_all(&cfg.state_dir)
+        .map_err(|e| format!("couldn't open the state dir: {e}"))?;
+    let differ_list = temp_sibling(&cfg.state_dir.join("share-differ.lst"));
+    let verified = rclone::stream(
+        cloud_args(
+            &[
+                "check",
+                "--one-way",
+                "--differ",
+                &differ_list.to_string_lossy(),
+            ],
+            &src,
+            &dest,
+        ),
+        |v| {
+            let s = &v["stats"];
+            on(PushProgress {
+                phase: PushPhase::Verify,
+                file: String::new(),
+                done: s["checks"].as_u64().unwrap_or(0),
+                total: s["totalChecks"].as_u64().unwrap_or(0),
+                speed: 0,
+                eta: -1,
+            });
+        },
+    );
+    let differ: Vec<String> = std::fs::read_to_string(&differ_list)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("{trip}/{me}/{l}"))
+        .collect();
+    let _ = std::fs::remove_file(&differ_list);
+    let verified = verified?;
+    if !differ.is_empty() {
+        return Err(format!(
+            "Share stopped before it replaced anything in the cloud: the cloud already holds a different file under {}. \
+             It may be another clip's only copy, shared from another computer or before this computer's records were reset, \
+             so Share leaves it; see the README on a name the cloud already holds",
+            differ.join(", ")
+        ));
+    }
+    // A failed upload whose check passes refused only to touch cloud files that
+    // already match yours (their times differ), so every byte is up.
+    if !verified && !copied {
+        return Err(
+            "upload didn't finish — your local copies are safe; Share again to resume".into(),
+        );
+    }
     if !verified {
         return Err(
             "cloud check failed — not marking shared; your local copies are safe. Share again to retry"

@@ -2153,6 +2153,91 @@ fn share_never_pushes_a_second_clip_over_the_first_ones_cloud_copy() {
     assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == second);
 }
 
+/// A second computer: its own library, state and card, sharing into the same cloud.
+fn another_computer(d: &Path, cloud: &Path) -> (Config, PathBuf) {
+    let dcim = d.join("other/card/DCIM");
+    fs::create_dir_all(d.join("other/state")).unwrap();
+    let mut c = cfg(
+        &d.join("other/Videos"),
+        &d.join("other/state"),
+        Some(dcim.clone()),
+    );
+    c.remote = cloud.display().to_string();
+    (c, dcim.join("GX010001.MP4"))
+}
+
+/// Import keeps a new clip off the names its records give other clips, but a
+/// computer whose records don't know the cloud's names (another computer, or one
+/// whose state folder was lost) imported a different clip under a name the cloud
+/// held, and Share's `rclone copy` replaced the cloud's clip with it (#61).
+#[test]
+fn share_never_replaces_a_cloud_clip_its_records_dont_know() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping unknown cloud name share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let dcim = d.path().join("card/DCIM");
+    fs::create_dir_all(d.path().join("state")).unwrap();
+    let card = dcim.join("GX010001.MP4");
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    let mut c = cfg(
+        &d.path().join("Videos"),
+        &d.path().join("state"),
+        Some(dcim),
+    );
+    c.remote = cloud.display().to_string();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("first share ok");
+
+    let (other, other_card) = another_computer(d.path(), &cloud);
+    reformat_with_a_new_clip(&other_card);
+    reel_core::import_window(&other, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    let err = reel_core::push_trip(&other, "bali", |_| {}).expect_err("Share refuses");
+
+    assert!(
+        fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first,
+        "the cloud's clip is untouched"
+    );
+    assert!(err.contains("bali/jaeho/gopro/GX010001.MP4"), "{err}");
+    assert_eq!(
+        reel_core::trips::trip_meta(&other.lib.join("bali"), "share"),
+        None,
+        "the trip is not marked shared"
+    );
+}
+
+/// The refusal above must not catch a clip the cloud already holds: the same card
+/// imported on a second computer shares as already up, even when that copy lost
+/// the card's file time, which makes `--immutable` fail the upload.
+#[test]
+fn share_of_a_clip_the_cloud_already_holds_from_another_computer_succeeds() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping same-clip share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (one, card) = another_computer(&d.path().join("one"), &cloud);
+    let (two, card_two) = another_computer(&d.path().join("two"), &cloud);
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    touch(&card_two, 0xA1, 3_000_000, FIRST);
+    reel_core::import_window(&one, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&one, "bali", |_| {}).expect("first share ok");
+    reel_core::import_window(&two, "bali", FIRST, FIRST, |_| {}).unwrap();
+    File::options()
+        .write(true)
+        .open(two.lib.join("bali/jaeho/gopro/GX010001.MP4"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(AFTER_REFORMAT as u64))
+        .unwrap();
+
+    let r = reel_core::push_trip(&two, "bali", |_| {}).expect("second share ok");
+    assert_eq!((r.files, r.uploaded), (1, 0), "nothing went up again");
+}
+
 #[test]
 fn a_clip_imported_into_an_archived_trip_never_takes_an_archived_clips_name() {
     if !have_rclone() {
@@ -2476,8 +2561,9 @@ fn the_mend_shares_refusal_gives_brings_the_lost_clip_back() {
 }
 
 /// The same state when the lost clip's card was cleared, so its cloud copy is its
-/// only one: copy that down beside the file under the next free number, give the
-/// clip's row that name, then Share.
+/// only one: move that to the next free number in the cloud (Share won't replace
+/// it), copy it down beside the file under that name, give the clip's row that
+/// name, then Share.
 #[test]
 fn the_mend_for_a_cleared_card_starts_from_the_cloud_copy() {
     if !have_rclone() {
@@ -2507,11 +2593,9 @@ fn the_mend_for_a_cleared_card_starts_from_the_cloud_copy() {
     import_over_the_same_name(&c, &card, "bali", "gopro");
 
     let gopro = lib.join("bali/jaeho/gopro");
-    fs::copy(
-        cloud.join("bali/jaeho/gopro/GX010001.MP4"),
-        gopro.join("GX010001-2.MP4"),
-    )
-    .unwrap();
+    let up = cloud.join("bali/jaeho/gopro");
+    fs::rename(up.join("GX010001.MP4"), up.join("GX010001-2.MP4")).unwrap();
+    fs::copy(up.join("GX010001-2.MP4"), gopro.join("GX010001-2.MP4")).unwrap();
     let renamed: String = fs::read_to_string(c.ledger_path())
         .unwrap()
         .lines()
@@ -2527,7 +2611,6 @@ fn the_mend_for_a_cleared_card_starts_from_the_cloud_copy() {
     fs::write(c.ledger_path(), renamed).unwrap();
 
     reel_core::push_trip(&c, "bali", |_| {}).expect("share ok once mended");
-    let up = cloud.join("bali/jaeho/gopro");
     assert!(fs::read(up.join("GX010001.MP4")).unwrap() == second);
     assert!(fs::read(up.join("GX010001-2.MP4")).unwrap() == first);
     reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok once mended");
