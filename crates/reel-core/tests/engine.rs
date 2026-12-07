@@ -2613,16 +2613,18 @@ fn share_never_says_to_delete_a_cloud_clip_that_isnt_the_one_your_file_holds() {
     let file = c.lib.join("bali/jaeho/gopro/GX010001.MP4");
     fs::write(&file, vec![0xB1; 3_000_000]).unwrap();
 
-    let refusal = || {
+    let refusal = |says: &str| {
         let err = reel_core::push_trip(&c, "bali", |_| {}).expect_err("Share refuses");
         assert!(!err.contains("rclone deletefile"), "{err}");
-        assert!(err.contains("another clip's only copy"), "{err}");
+        assert!(err.contains(says), "{err}");
         assert!(fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first);
     };
-    refusal();
+    // The row and the cloud are the first clip; only the file differs, so the
+    // file is what moves, without the row (#70).
+    refusal("isn't the clip this computer's records give its name");
     let held = fileid_of(&file).unwrap();
     Ledger::update(&c.ledger_path(), |l| l.rows[0].id = held.clone()).unwrap();
-    refusal();
+    refusal("another clip's only copy");
 }
 
 #[test]

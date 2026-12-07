@@ -58,10 +58,12 @@ const IMMUTABLE_SAME_BYTES: &str = "Timestamp mismatch between immutable objects
 /// baseline records that name at your file's size, this computer shared it, and
 /// when the cloud's file is also the same clip as yours by content id (its size and
 /// first and last 4 MiB), the two differ only inside: a bad copy that Copy again
-/// mended on your side, likely. Anything else may be another clip's only copy,
-/// even at your file's size: an older build's Move could leave a file under
-/// another clip's name, with that clip in the cloud (#62). Reading the cloud's ids
-/// takes up to 8 MiB a file, so each shows as a Verify step.
+/// mended on your side, likely. When the cloud's file is the clip your ledger row
+/// for that name records and yours isn't, your file is the stray: an older build's
+/// Move could leave a file under another clip's name, with that clip in the cloud
+/// (#62), and moving the row with the file would carry the cloud clip's record
+/// onto it (#70). Anything else may be another clip's only copy. Reading the ids
+/// takes up to 8 MiB a file each side, so each file shows as a Verify step.
 fn already_in_cloud(
     cfg: &Config,
     trip: &str,
@@ -71,7 +73,9 @@ fn already_in_cloud(
     on: &mut impl FnMut(PushProgress),
 ) -> String {
     let base = FileSet::load(&cfg.base_path(trip));
+    let ledger = Ledger::load(&cfg.ledger_path());
     let mut ours = Vec::new();
+    let mut strays = Vec::new();
     let mut others = Vec::new();
     for (i, n) in names.iter().enumerate() {
         on(PushProgress {
@@ -83,14 +87,19 @@ fn already_in_cloud(
             eta: -1,
         });
         let file = src.join(n);
+        let rel = format!("{}/{n}", cfg.user);
         let size = std::fs::metadata(&file).map(|m| m.len()).ok();
-        let same_clip = || {
-            fileid_of(&file)
-                .ok()
-                .is_some_and(|id| rclone::fileid_at(&format!("{dest}/{n}")) == Some(id))
-        };
-        if size.is_some() && base.get(&format!("{}/{n}", cfg.user)) == size && same_clip() {
+        let yours = fileid_of(&file).ok();
+        let cloud = rclone::fileid_at(&format!("{dest}/{n}"));
+        let recorded = ledger
+            .rows
+            .iter()
+            .find(|r| r.trip == trip && row_rel(&r.person, &r.camera, &r.base) == rel)
+            .map(|r| r.id.clone());
+        if yours.is_some() && yours == cloud && size.is_some() && base.get(&rel) == size {
             ours.push(n);
+        } else if cloud.is_some() && recorded == cloud && yours != cloud {
+            strays.push(n);
         } else {
             others.push(n);
         }
@@ -108,6 +117,15 @@ fn already_in_cloud(
              shared from another computer or before this computer's records were reset, so Share leaves it; \
              see the README on a name the cloud already holds",
             named(&others)
+        ));
+    }
+    if !strays.is_empty() {
+        why.push(format!(
+            "your file {} isn't the clip this computer's records give its name; the cloud's file \
+             under that name is, so Share leaves it. Rename your file, and its path in marks.tsv if it \
+             has marks, to a name neither the trip nor the cloud holds, but not its row in imported.tsv, \
+             which records the cloud's clip; then Share",
+            named(&strays)
         ));
     }
     if !ours.is_empty() {
