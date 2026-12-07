@@ -163,6 +163,16 @@ pub struct CloudClip {
     pub captured: Option<i64>,
 }
 
+/// An archived trip's clips in the cloud, as `sync::cloud_clips` reads them.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudClips {
+    pub clips: Vec<CloudClip>,
+    /// When the cached listing they come from was taken, unix seconds; `None`
+    /// when no listing was, and they come from the baseline or the ledger.
+    pub checked: Option<i64>,
+}
+
 /// The full sync picture for one trip: every drift bucket with its clips, so the
 /// Sync panel can list and act on each. `offline` means a fresh cloud fetch was
 /// asked for but the remote was unreachable (buckets then reflect the cache).

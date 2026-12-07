@@ -1906,9 +1906,9 @@ async function openShelf(t) {
     openSync(t, "restoreCloud");
   };
   shelfDlg.showModal();
-  let clips;
+  let clips, checked;
   try {
-    clips = await invoke("cloud_clips", { trip: t.name });
+    ({ clips, checked } = await invoke("cloud_clips", { trip: t.name }));
   } catch (e) {
     if (gen !== shelfGen || !shelfDlg.open) return;
     $("#shelf-error").textContent = String(e);
@@ -1916,14 +1916,13 @@ async function openShelf(t) {
     return;
   }
   if (gen !== shelfGen || !shelfDlg.open) return;
+  // The count is this computer's records, as of its last look at the cloud (#74).
+  const when = checked ? `checked ${ago(checked)}` : "not checked yet";
   if (!clips.length) {
-    $("#shelf-meta").textContent = "No clip of this trip is listed in the cloud.";
+    $("#shelf-meta").textContent = `No clip of this trip is listed in the cloud · ${when}.`;
     return;
   }
   const bytes = clips.reduce((n, k) => n + k.bytes, 0);
-  // The count is this computer's records, as of its last look at the cloud (#74).
-  const checked = t.sync?.lastCloudCheck;
-  const when = checked ? `checked ${ago(checked)}` : "not checked yet";
   $("#shelf-meta").textContent = `${plural(clips.length, "clip")} in the cloud · ${fmtBytes(
     bytes
   )} · ${when}. These are the pictures this computer kept of them; restore the trip to play them.`;

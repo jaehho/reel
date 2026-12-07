@@ -2328,6 +2328,7 @@ fn an_archived_trip_lists_its_cloud_clips_in_capture_order_with_their_poster_key
     let listed = || {
         reel_core::cloud_clips(&c, "bali")
             .unwrap()
+            .clips
             .into_iter()
             .map(|k| (k.item.name, k.fileid, k.captured))
             .collect::<Vec<_>>()
@@ -2378,7 +2379,7 @@ fn an_archived_trip_still_lists_clips_shared_after_its_cloud_was_listed_empty() 
     let c = archive_one_clip(d.path(), &d.path().join("cloud"), |c| {
         reel_core::sync_status(c, "bali", true).expect("listing of an empty cloud ok");
     });
-    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().clips.len(), 1);
     assert_eq!(card_in_cloud(&c, "bali"), 1);
 }
 
@@ -2394,7 +2395,7 @@ fn an_archived_trip_with_no_sync_records_lists_the_clips_its_ledger_knows() {
     let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
     fs::remove_file(c.base_path("bali")).unwrap();
     let _ = fs::remove_file(c.cloud_cache_path("bali"));
-    let clips = reel_core::cloud_clips(&c, "bali").unwrap();
+    let clips = reel_core::cloud_clips(&c, "bali").unwrap().clips;
     assert_eq!(clips.len(), 1);
     assert!(clips[0].fileid.is_some() && clips[0].captured == Some(FIRST));
     assert_eq!(card_in_cloud(&c, "bali"), 1);
@@ -2417,7 +2418,7 @@ fn an_archived_trip_renamed_offline_offers_restore_where_it_lists_its_clips() {
     reel_core::rename_trip(&c_off, "bali", "flores").expect("rename queued offline");
 
     assert_eq!(card_in_cloud(&c, "flores"), 1);
-    assert_eq!(reel_core::cloud_clips(&c, "flores").unwrap().len(), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "flores").unwrap().clips.len(), 1);
     for refresh in [false, true] {
         let s = reel_core::sync_status(&c, "flores", refresh).unwrap();
         assert_eq!(
@@ -2440,7 +2441,7 @@ fn an_archived_trip_with_an_empty_baseline_lists_the_clips_its_ledger_knows() {
     let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
     fs::write(c.base_path("bali"), "").unwrap();
     let _ = fs::remove_file(c.cloud_cache_path("bali"));
-    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().clips.len(), 1);
     assert_eq!(card_in_cloud(&c, "bali"), 1);
 }
 

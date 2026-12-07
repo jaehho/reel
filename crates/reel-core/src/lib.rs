@@ -50,12 +50,13 @@ pub use edit::open_in_editor;
 pub use import::import_window;
 pub use model::{
     ArchivePhase, ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, ClipHealth, ClipRef,
-    CloudClip, Contributor, CutProgress, CutResult, DeletePreview, DeleteResult, DupCopy, DupGroup,
-    DupLoc, DupProgress, DupReport, DupResolution, DupResolveResult, ImportProgress, ImportResult,
-    Mark, MoveResult, Playlist, PullProgress, PullResult, PushPhase, PushProgress, PushResult,
-    ReclaimPlan, ReclaimResult, RecopyResult, RestoreResult, ReviewClip, Session, Share, Sharee,
-    StillResult, SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress,
-    SyncResult, TimelineResult, Trip, TripShare, TripState, TripSync, WipePhase, WipeProgress,
+    CloudClip, CloudClips, Contributor, CutProgress, CutResult, DeletePreview, DeleteResult,
+    DupCopy, DupGroup, DupLoc, DupProgress, DupReport, DupResolution, DupResolveResult,
+    ImportProgress, ImportResult, Mark, MoveResult, Playlist, PullProgress, PullResult, PushPhase,
+    PushProgress, PushResult, ReclaimPlan, ReclaimResult, RecopyResult, RestoreResult, ReviewClip,
+    Session, Share, Sharee, StillResult, SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan,
+    SyncPlanTrip, SyncProgress, SyncResult, TimelineResult, Trip, TripShare, TripState, TripSync,
+    WipePhase, WipeProgress,
 };
 pub use organize::{merge_trips, move_clips, rename_trip};
 pub use proxy::{ensure_card_proxy, ensure_proxy};
