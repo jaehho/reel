@@ -7,7 +7,10 @@
 //! only (the cameras' `.LRF`/`.LRV`/`.THM` proxies stay local), and refuses to
 //! mark a trip shared unless rclone's own `check` confirms every byte landed —
 //! the share state is what lets the UI call a card "safe to clear", so it must
-//! never be claimed without proof.
+//! never be claimed without proof. The upload never replaces a file already in
+//! the cloud: a different file under one of your names may be another clip's
+//! only copy, put there by another computer or before this one's records were
+//! reset (#61).
 
 use crate::config::Config;
 use crate::ledger::{Ledger, LedgerRow};
@@ -15,9 +18,9 @@ use crate::media::{fileid_of, masters_in};
 use crate::model::{PushPhase, PushProgress, PushResult};
 use crate::organize::row_rel;
 use crate::rclone;
-use crate::store::FileSet;
+use crate::store::{temp_sibling, FileSet};
 use crate::trips::set_trip_meta;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -42,6 +45,55 @@ fn cloud_args(lead: &[&str], src: &Path, dest: &str) -> Vec<OsString> {
     a.push(src.as_os_str().to_os_string());
     a.push(dest.into());
     a
+}
+
+/// What rclone 1.76 logs for a file `--immutable` would not replace, and, before
+/// that, for one whose bytes it compared by hash and found the same, only the
+/// times differing. A change in either wording makes Share refuse more, never less.
+const IMMUTABLE_REFUSED: &str = "immutable file modified";
+const IMMUTABLE_SAME_BYTES: &str = "Timestamp mismatch between immutable objects";
+
+/// Share's refusal for `names`, your files (relative to `src`, `<trip>/<you>`)
+/// whose name the cloud holds for a different file at `dest`. A file this
+/// computer's baseline records under that name at your file's size is one it
+/// shared itself, and the likely story is a bad copy of the same clip.
+fn already_in_cloud(cfg: &Config, trip: &str, src: &Path, dest: &str, names: &[String]) -> String {
+    let base = FileSet::load(&cfg.base_path(trip));
+    let (ours, others): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| {
+        let size = std::fs::metadata(src.join(n)).map(|m| m.len()).ok();
+        size.is_some() && base.get(&format!("{}/{n}", cfg.user)) == size
+    });
+    let named = |v: &[&String]| {
+        v.iter()
+            .map(|n| format!("{trip}/{}/{n}", cfg.user))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut why = Vec::new();
+    if !others.is_empty() {
+        why.push(format!(
+            "the cloud already holds a different file under {}. It may be another clip's only copy, \
+             shared from another computer or before this computer's records were reset, so Share leaves it; \
+             see the README on a name the cloud already holds",
+            named(&others)
+        ));
+    }
+    if !ours.is_empty() {
+        let delete: Vec<String> = ours
+            .iter()
+            .map(|n| format!("rclone deletefile {dest}/{n}"))
+            .collect();
+        why.push(format!(
+            "the cloud's copy of {} differs from yours, though this computer shared it. \
+             If Copy again mended your copy, the cloud's is the bad one: delete it ({}) and Share again",
+            named(&ours),
+            delete.join("; ")
+        ));
+    }
+    format!(
+        "Share stopped before it replaced anything in the cloud: {}",
+        why.join("; and ")
+    )
 }
 
 /// Your library files in `trip` that two or more ledger rows record, each named
@@ -145,10 +197,13 @@ pub fn push_trip(
     let mut uploaded = 0u64;
     let mut landed = 0usize; // files rclone reports done — what a stop keeps
     let mut planned = 0usize; // totalTransfers: the leg's full set on success
-    let copied = rclone::stream(
+    let mut refused: BTreeSet<String> = BTreeSet::new();
+    let mut same_bytes: BTreeSet<String> = BTreeSet::new();
+    let copied = rclone::stream_logged(
         cloud_args(
             &[
                 "copy",
+                "--immutable",
                 "--transfers",
                 "2",
                 "--checkers",
@@ -183,27 +238,49 @@ pub fn push_trip(
                 eta: s["eta"].as_f64().map(|x| x as i64).unwrap_or(-1),
             });
         },
+        |v| {
+            let (Some(msg), Some(file)) = (v["msg"].as_str(), v["object"].as_str()) else {
+                return;
+            };
+            if msg.contains(IMMUTABLE_REFUSED) {
+                refused.insert(file.to_string());
+            }
+            if msg.contains(IMMUTABLE_SAME_BYTES) {
+                same_bytes.insert(file.to_string());
+            }
+        },
     )?;
-    if !copied {
-        // A deliberate stop (#56): the files that landed are safe and resumable.
-        // Nothing is marked shared and the baseline is untouched — the next
-        // Share picks up where this left off. `files` counts what landed, so
-        // the caller can say "stopped after 14 of 31".
-        if crate::cancel::stopped() {
-            return Ok(PushResult {
-                trip: trip.to_string(),
-                files: landed,
-                bytes: 0,
-                uploaded,
-                stopped: true,
-            });
-        }
+    // A deliberate stop (#56): the files that landed are safe and resumable.
+    // Nothing is marked shared and the baseline is untouched — the next Share
+    // picks up where this left off. `files` counts what landed, so the caller can
+    // say "stopped after 14 of 31".
+    if !copied && crate::cancel::stopped() {
+        return Ok(PushResult {
+            trip: trip.to_string(),
+            files: landed,
+            bytes: 0,
+            uploaded,
+            stopped: true,
+        });
+    }
+
+    // `--immutable` failed the upload on each cloud file it would have replaced.
+    // Only one whose bytes rclone found the same, by a hash both sides have, is
+    // harmless; on a cloud with no hash in common the check after this compares
+    // sizes alone, so any other refusal stops the Share here.
+    let unproven: Vec<String> = refused.difference(&same_bytes).cloned().collect();
+    if !unproven.is_empty() {
+        return Err(already_in_cloud(cfg, trip, &src, &dest, &unproven));
+    }
+    if !copied && refused.is_empty() {
         return Err(
             "upload didn't finish — your local copies are safe; Share again to resume".into(),
         );
     }
 
     // ---- verify every master is byte-present before claiming the trip shared ----
+    // `--differ` names a cloud file of your size and time whose bytes differ, which
+    // the upload skips as unchanged: a bad copy of your clip, or another clip.
     on(PushProgress {
         phase: PushPhase::Verify,
         file: String::new(),
@@ -212,17 +289,43 @@ pub fn push_trip(
         speed: 0,
         eta: -1,
     });
-    let verified = rclone::stream(cloud_args(&["check", "--one-way"], &src, &dest), |v| {
-        let s = &v["stats"];
-        on(PushProgress {
-            phase: PushPhase::Verify,
-            file: String::new(),
-            done: s["checks"].as_u64().unwrap_or(0),
-            total: s["totalChecks"].as_u64().unwrap_or(0),
-            speed: 0,
-            eta: -1,
-        });
-    })?;
+    std::fs::create_dir_all(&cfg.state_dir)
+        .map_err(|e| format!("couldn't open the state dir: {e}"))?;
+    let differ_list = temp_sibling(&cfg.state_dir.join("share-differ.lst"));
+    let verified = rclone::stream(
+        cloud_args(
+            &[
+                "check",
+                "--one-way",
+                "--differ",
+                &differ_list.to_string_lossy(),
+            ],
+            &src,
+            &dest,
+        ),
+        |v| {
+            let s = &v["stats"];
+            on(PushProgress {
+                phase: PushPhase::Verify,
+                file: String::new(),
+                done: s["checks"].as_u64().unwrap_or(0),
+                total: s["totalChecks"].as_u64().unwrap_or(0),
+                speed: 0,
+                eta: -1,
+            });
+        },
+    );
+    let differ: Vec<String> = std::fs::read_to_string(&differ_list)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let _ = std::fs::remove_file(&differ_list);
+    let verified = verified?;
+    if !differ.is_empty() {
+        return Err(already_in_cloud(cfg, trip, &src, &dest, &differ));
+    }
     if !verified {
         return Err(
             "cloud check failed — not marking shared; your local copies are safe. Share again to retry"
