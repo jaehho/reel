@@ -49,10 +49,10 @@ pub use dedup::{resolve as resolve_dupes, scan as scan_dupes};
 pub use edit::open_in_editor;
 pub use import::import_window;
 pub use model::{
-    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, ClipHealth, ClipRef, CloudClip,
-    Contributor, CutProgress, CutResult, DeletePreview, DeleteResult, DupCopy, DupGroup, DupLoc,
-    DupProgress, DupReport, DupResolution, DupResolveResult, ImportProgress, ImportResult, Mark,
-    MoveResult, Playlist, PullProgress, PullResult, PushPhase, PushProgress, PushResult,
+    ArchivePhase, ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, ClipHealth, ClipRef,
+    CloudClip, Contributor, CutProgress, CutResult, DeletePreview, DeleteResult, DupCopy, DupGroup,
+    DupLoc, DupProgress, DupReport, DupResolution, DupResolveResult, ImportProgress, ImportResult,
+    Mark, MoveResult, Playlist, PullProgress, PullResult, PushPhase, PushProgress, PushResult,
     ReclaimPlan, ReclaimResult, RecopyResult, RestoreResult, ReviewClip, Session, Share, Sharee,
     StillResult, SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress,
     SyncResult, TimelineResult, Trip, TripShare, TripState, TripSync, WipePhase, WipeProgress,

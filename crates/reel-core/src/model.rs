@@ -766,11 +766,21 @@ pub struct ReclaimResult {
     pub bytes: u64,
 }
 
-/// Streamed while archiving a trip — rclone's per-file count as it confirms every
-/// master is in the cloud before any local raw is freed.
+/// Which leg of an archive is running: confirming every master is in the cloud,
+/// then keeping a poster of each before the raw is freed (#17).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchivePhase {
+    Verify,
+    Posters,
+}
+
+/// Streamed while archiving a trip: rclone's per-file count as it confirms every
+/// master is in the cloud, then the posters kept, before any local raw is freed.
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveProgress {
+    pub phase: ArchivePhase,
     pub done: u64,
     pub total: u64,
 }

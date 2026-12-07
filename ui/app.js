@@ -1535,11 +1535,12 @@ function checkProgress(mine) {
       setCBar(p.bytesDone / p.bytesTotal);
       return;
     }
-    if (p.phase === "identify") {
+    if (p.phase === "identify" || p.phase === "posters") {
+      const unit = p.phase === "identify" ? "file" : "clip";
       const rate = secs > 1 ? (p.done - from.done) / secs : 0;
-      const bits = [`${p.done} of ${plural(p.total, "file")}`];
-      if (rate) bits.push(`${rate.toFixed(rate < 10 ? 1 : 0)} files/s`, `${fmtEta((p.total - p.done) / rate)} left`);
-      cStage.textContent = "Reading the card…";
+      const bits = [`${p.done} of ${plural(p.total, unit)}`];
+      if (rate) bits.push(`${rate.toFixed(rate < 10 ? 1 : 0)} ${unit}s/s`, `${fmtEta((p.total - p.done) / rate)} left`);
+      cStage.textContent = p.phase === "identify" ? "Reading the card…" : "Keeping a picture of each clip…";
       cCount.textContent = bits.join("  ·  ");
       setCBar(p.total ? p.done / p.total : 0);
       return;

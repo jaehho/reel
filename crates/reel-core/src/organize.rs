@@ -29,7 +29,9 @@ use crate::media::{fileid_of, masters_in, native_proxy_of, rel_stem, under};
 use crate::model::{Mark, MoveResult};
 use crate::rclone;
 use crate::review::{read_marks, update_marks, write_marks};
-use crate::store::{forget_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp, PARTIAL_TAG};
+use crate::store::{
+    forget_in_cloud_cache, note_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp, PARTIAL_TAG,
+};
 use crate::sync::rel_of;
 use crate::trips::{set_trip_meta, trip_meta};
 use std::cell::OnceCell;
@@ -682,6 +684,7 @@ fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str) {
             b.insert(rel, *size);
         }
     });
+    note_in_cloud_cache(&cfg.cloud_cache_path(dest), &adds);
     for (trip, rels) in removes {
         let _ = FileSet::update(&cfg.base_path(&trip), |b| {
             for rel in &rels {

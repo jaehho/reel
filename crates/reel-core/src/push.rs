@@ -363,6 +363,7 @@ pub fn push_trip(
             base.insert(rel, *size);
         }
     });
+    crate::store::note_in_cloud_cache(&cfg.cloud_cache_path(trip), &rows);
 
     let bytes = mine
         .iter()

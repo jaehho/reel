@@ -24,8 +24,10 @@ use crate::model::{
 };
 use crate::organize::row_rel;
 use crate::rclone;
-use crate::store::{load_cloud_cache, now_epoch, save_cloud_cache, FileSet, Pending, PendingOp};
-use crate::trips::{trip_dirs, trip_meta};
+use crate::store::{
+    load_cloud_cache, now_epoch, save_cloud_cache, CloudCache, FileSet, Pending, PendingOp,
+};
+use crate::trips::{reads_archived, trip_dirs, trip_meta};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -411,40 +413,73 @@ pub(crate) fn your_cloud_set(cfg: &Config, trip: &str, local: &FileSet) -> FileS
     known
 }
 
-/// With no cloud listing cached yet, the baseline's clips you don't have locally
-/// are the cloud-only ones (archived or freed raw): a good network-free estimate,
-/// so an archived trip reads "☁ N in cloud" without a refresh first.
-fn baseline_only(user: &str, l: &FileSet, b: &FileSet) -> Vec<SyncItem> {
-    b.files
+/// The clips of `trip` in the cloud and not here (`l`): what the dashboard card
+/// counts as "in cloud" and an archived trip's footage lists (#17). The cached
+/// cloud listing decides when there is one and no queued rename or purge has left
+/// it describing the old name. Without it the baseline does, a network-free
+/// estimate that lets an archived trip read "☁ N in cloud" before any refresh.
+/// With no baseline file either (a trip archived by the old script, or a state
+/// folder lost since), an archived trip's own ledger rows whose files aren't here
+/// do, since archive frees only what it verified in the cloud.
+#[allow(clippy::too_many_arguments)]
+fn cloud_only_items(
+    cfg: &Config,
+    trip: &str,
+    l: &FileSet,
+    b: &FileSet,
+    c: &CloudCache,
+    pending: &Pending,
+    ledger: &Ledger,
+    archived: bool,
+) -> Vec<SyncItem> {
+    if c.checked.is_some() && !is_migrating(pending, trip) {
+        let skip = pending_move_rels(pending, trip);
+        return classify(&cfg.user, l, b, &c.files, &skip).cloud_only;
+    }
+    if cfg.base_path(trip).exists() {
+        return b
+            .files
+            .iter()
+            .filter(|(rel, _)| !l.contains(rel))
+            .map(|(rel, &size)| item(rel, size, person_of(rel) == cfg.user))
+            .collect();
+    }
+    if !archived {
+        return Vec::new();
+    }
+    ledger
+        .rows
         .iter()
+        .filter(|r| r.trip == trip)
+        .map(|r| (row_rel(&r.person, &r.camera, &r.base), r))
         .filter(|(rel, _)| !l.contains(rel))
-        .map(|(rel, &size)| item(rel, size, person_of(rel) == user))
+        .map(|(rel, r)| item(&rel, r.bytes.parse().unwrap_or(0), r.person == cfg.user))
         .collect()
 }
 
-/// The clips the dashboard card counts as "in cloud" for `trip`, each with what
-/// the ledger remembers of it, so an archived trip's footage can be looked through
-/// with nothing coming back down (#17): the content id keys the poster cache,
-/// which outlives the footage, and the capture time orders the clips. A clip this
-/// computer never imported (a friend's) has neither. Network-free, like `brief`.
+/// [`cloud_only_items`] for `trip`, each with what the ledger remembers of it, so
+/// an archived trip's footage can be looked through with nothing coming back down
+/// (#17): the content id keys the poster cache, which outlives the footage, and
+/// the capture time orders the clips. A clip this computer never imported (a
+/// friend's) has neither. Network-free, like `brief`.
 pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<Vec<CloudClip>, String> {
     if !valid_trip(trip) {
         return Err(format!("not a trip name: {trip:?}"));
     }
     let dir = cfg.lib.join(trip);
-    let l = local_set_from(&masters_in(&dir), &dir);
-    let b = FileSet::load(&cfg.base_path(trip));
-    let pending = Pending::load(&cfg.pending_path());
-    let c = load_cloud_cache(&cfg.cloud_cache_path(trip));
-    let items = if is_migrating(&pending, trip) {
-        Vec::new()
-    } else if c.checked.is_some() {
-        let skip = pending_move_rels(&pending, trip);
-        classify(&cfg.user, &l, &b, &c.files, &skip).cloud_only
-    } else {
-        baseline_only(&cfg.user, &l, &b)
-    };
+    let masters = masters_in(&dir);
+    let l = local_set_from(&masters, &dir);
     let ledger = Ledger::load(&cfg.ledger_path());
+    let items = cloud_only_items(
+        cfg,
+        trip,
+        &l,
+        &FileSet::load(&cfg.base_path(trip)),
+        &load_cloud_cache(&cfg.cloud_cache_path(trip)),
+        &Pending::load(&cfg.pending_path()),
+        &ledger,
+        reads_archived(&dir, masters.len()),
+    );
     let rows: HashMap<String, &LedgerRow> = ledger
         .rows
         .iter()
@@ -474,7 +509,14 @@ pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<Vec<CloudClip>, String> {
 
 /// Compact status for the dashboard card — tier-1 "to share" always, plus the
 /// cloud-side buckets from the cache when one exists. Network-free.
-pub fn brief(cfg: &Config, trip: &str, masters: &[PathBuf], trip_dir: &Path) -> SyncBrief {
+pub fn brief(
+    cfg: &Config,
+    trip: &str,
+    masters: &[PathBuf],
+    trip_dir: &Path,
+    ledger: &Ledger,
+    archived: bool,
+) -> SyncBrief {
     let l = local_set_from(masters, trip_dir);
     let b = FileSet::load(&cfg.base_path(trip));
     let pending = Pending::load(&cfg.pending_path());
@@ -490,17 +532,14 @@ pub fn brief(cfg: &Config, trip: &str, masters: &[PathBuf], trip_dir: &Path) -> 
         tier1_to_push(cfg, &l, &b, trip).len()
     };
     let (mut to_pull, mut deleted_local, mut deleted_upstream, mut conflicts) = (0, 0, 0, 0);
-    let mut cloud_only = 0;
     if !migrating && c.checked.is_some() {
         let d = classify(&cfg.user, &l, &b, &c.files, &skip);
         to_pull = d.to_pull.len();
         deleted_local = d.deleted_local.len();
         deleted_upstream = d.deleted_upstream.len();
-        cloud_only = d.cloud_only.len();
         conflicts = d.conflicts.len();
-    } else if !migrating {
-        cloud_only = baseline_only(&cfg.user, &l, &b).len();
     }
+    let cloud_only = cloud_only_items(cfg, trip, &l, &b, &c, &pending, ledger, archived).len();
     let pending = pending.count_for(trip);
     SyncBrief {
         to_push,

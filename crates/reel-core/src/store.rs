@@ -433,6 +433,22 @@ pub fn forget_in_cloud_cache(path: &Path, rels: &[String]) {
     }
 }
 
+/// Add `rows` (rel, size) to a cached cloud listing, for clips an op just put in
+/// the cloud folder it describes and verified there: the other half of
+/// [`forget_in_cloud_cache`]. Without it a listing taken before a Share kept
+/// counting the shared clips as gone, so an archived trip read "0 in cloud". A
+/// trip never listed has no cache to correct.
+pub fn note_in_cloud_cache(path: &Path, rows: &[(String, u64)]) {
+    let cache = load_cloud_cache(path);
+    if let Some(checked) = cache.checked {
+        let mut files = cache.files;
+        for (rel, size) in rows {
+            files.insert(rel, *size);
+        }
+        let _ = save_cloud_cache(path, checked, &files);
+    }
+}
+
 /// Write `body` to `path` through a temp sibling + rename, so a reader never sees
 /// a partial file. Mirrors `Ledger::save`.
 ///
