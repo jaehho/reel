@@ -25,7 +25,7 @@ use crate::model::{
 use crate::organize::row_rel;
 use crate::rclone;
 use crate::store::{
-    load_cloud_cache, now_epoch, save_cloud_cache, CloudCache, FileSet, Pending, PendingOp,
+    load_cloud_cache, now_epoch, save_cloud_listing, CloudCache, FileSet, Pending, PendingOp,
 };
 use crate::trips::{reads_archived, trip_dirs, trip_meta};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -291,12 +291,14 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
     let mut offline = false;
     let (r, last_check, live): (Option<FileSet>, Option<i64>, bool) = if refresh {
         if rclone::remote_ok(&cfg.remote).is_ok() {
-            let fetched = cloud_set(cfg, trip)?;
+            let cache_p = cfg.cloud_cache_path(trip);
+            let before = load_cloud_cache(&cache_p);
+            let mut fetched = cloud_set(cfg, trip)?;
             let now = now_epoch();
             // Not while migrating: the listing is empty because the footage is
             // still under the old name, and caching that would outlive the rename.
             if !migrating {
-                let _ = save_cloud_cache(&cfg.cloud_cache_path(trip), now, &fetched);
+                fetched = save_cloud_listing(&cache_p, &before, now, fetched);
             }
             // Migration: the first time we see a trip's cloud with no baseline file
             // yet, adopt what's already synced — clips present both sides, plus your

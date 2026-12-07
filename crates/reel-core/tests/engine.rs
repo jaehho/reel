@@ -7318,3 +7318,35 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     assert_eq!(pl.last, None);
     assert!(pl.watched.is_empty());
 }
+
+/// A cloud listing saved after a slow fetch keeps what an op noted in or dropped
+/// from the cached listing while the fetch ran. Saved whole, a listing begun
+/// before a Share finished counted the shared clips as gone again (#69).
+#[test]
+fn a_cloud_listing_keeps_the_edits_made_while_it_was_fetched() {
+    use reel_core::store::{
+        forget_in_cloud_cache, load_cloud_cache, note_in_cloud_cache, save_cloud_cache,
+        save_cloud_listing, FileSet,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("bali.cloud");
+    let mut listed = FileSet::default();
+    listed.insert("jaeho/dji/A.MP4", 10);
+    listed.insert("jaeho/dji/B.MP4", 20);
+    save_cloud_cache(&p, 1, &listed).unwrap();
+    let before = load_cloud_cache(&p);
+    // A Share and a delete land while the next listing is in flight, which saw
+    // neither.
+    note_in_cloud_cache(&p, &[("jaeho/dji/C.MP4".into(), 30)]);
+    forget_in_cloud_cache(&p, &["jaeho/dji/B.MP4".into()]);
+
+    let merged = save_cloud_listing(&p, &before, 2, listed);
+    let saved = load_cloud_cache(&p);
+    assert_eq!(saved.checked, Some(2));
+    assert_eq!(saved.files.files, merged.files);
+    let want = [
+        ("jaeho/dji/A.MP4".to_string(), 10),
+        ("jaeho/dji/C.MP4".to_string(), 30),
+    ];
+    assert_eq!(merged.files.into_iter().collect::<Vec<_>>(), want);
+}

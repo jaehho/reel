@@ -417,36 +417,68 @@ pub fn save_cloud_cache(path: &Path, checked: i64, files: &FileSet) -> io::Resul
     write_atomic(path, &s)
 }
 
+/// Edit a cached cloud listing under the state lock, keeping when it was listed.
+/// A trip never listed has no cache to edit.
+fn update_cloud_cache(path: &Path, f: impl FnOnce(&mut FileSet)) {
+    let _g = state_guard();
+    let cache = load_cloud_cache(path);
+    if let Some(checked) = cache.checked {
+        let mut files = cache.files;
+        f(&mut files);
+        let _ = save_cloud_cache(path, checked, &files);
+    }
+}
+
 /// Drop `rels` from a cached cloud listing, for clips that just left the cloud
 /// folder it describes. The cache is only rewritten by a live listing, so an op
 /// that removes a clip must edit it too or the clip keeps counting (a delete
 /// confirm would name footage that is gone, and a status would read the baseline
-/// drop as a zombie to clean). A trip never listed has no cache to correct.
+/// drop as a zombie to clean).
 pub fn forget_in_cloud_cache(path: &Path, rels: &[String]) {
-    let cache = load_cloud_cache(path);
-    if let Some(checked) = cache.checked {
-        let mut files = cache.files;
+    update_cloud_cache(path, |files| {
         for rel in rels {
             files.remove(rel);
         }
-        let _ = save_cloud_cache(path, checked, &files);
-    }
+    });
 }
 
 /// Add `rows` (rel, size) to a cached cloud listing, for clips an op just put in
 /// the cloud folder it describes and verified there: the other half of
 /// [`forget_in_cloud_cache`]. Without it a listing taken before a Share kept
-/// counting the shared clips as gone, so an archived trip read "0 in cloud". A
-/// trip never listed has no cache to correct.
+/// counting the shared clips as gone, so an archived trip read "0 in cloud".
 pub fn note_in_cloud_cache(path: &Path, rows: &[(String, u64)]) {
-    let cache = load_cloud_cache(path);
-    if let Some(checked) = cache.checked {
-        let mut files = cache.files;
+    update_cloud_cache(path, |files| {
         for (rel, size) in rows {
             files.insert(rel, *size);
         }
-        let _ = save_cloud_cache(path, checked, &files);
+    });
+}
+
+/// Save `fetched`, a live listing taken at `checked`, as the cached one, keeping
+/// what ops noted in or dropped from the cache while it was fetched (`before` is
+/// the cache as it stood when the fetch began), and return what was saved. Saved
+/// whole, a listing begun before a Share finished put the shared clips back to
+/// "gone" until the next one (#69).
+pub fn save_cloud_listing(
+    path: &Path,
+    before: &CloudCache,
+    checked: i64,
+    mut fetched: FileSet,
+) -> FileSet {
+    let _g = state_guard();
+    let now = load_cloud_cache(path);
+    for (rel, &size) in &now.files.files {
+        if before.files.get(rel) != Some(size) {
+            fetched.insert(rel, size);
+        }
     }
+    for rel in before.files.files.keys() {
+        if !now.files.contains(rel) {
+            fetched.remove(rel);
+        }
+    }
+    let _ = save_cloud_cache(path, checked, &fetched);
+    fetched
 }
 
 /// Write `body` to `path` through a temp sibling + rename, so a reader never sees
