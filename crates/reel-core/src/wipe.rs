@@ -32,6 +32,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How often the hashing's progress is reported: a few redraws a second.
+const REDRAW_EVERY: Duration = Duration::from_millis(200);
 
 fn base_of(p: &Path) -> String {
     p.file_name()
@@ -296,10 +300,18 @@ pub fn plan_reclaim(
     let count = placed.len() as u64;
     let bytes_total: u64 = placed.iter().map(Placed::bytes_to_hash).sum();
     let mut bytes_done = 0u64;
+    // Hashing reads a chunk in a few milliseconds from a fast disk; a report per
+    // chunk would redraw the bar hundreds of times a second.
+    let mut shown: Option<Instant> = None;
     for (i, p) in placed.iter().enumerate() {
         let label = base_of(p.card);
+        let start = bytes_done;
         let mut tick = |read: u64| {
             bytes_done += read;
+            if read > 0 && shown.is_some_and(|t| t.elapsed() < REDRAW_EVERY) {
+                return;
+            }
+            shown = Some(Instant::now());
             on(WipeProgress {
                 phase: WipePhase::Match,
                 done: i as u64,
@@ -310,7 +322,10 @@ pub fn plan_reclaim(
             });
         };
         tick(0);
-        match prove(p.row, p.card, &p.local, &mut tick) {
+        let proof = prove(p.row, p.card, &p.local, &mut tick);
+        // A read that failed partway left the rest of this file unread.
+        bytes_done = start + p.bytes_to_hash();
+        match proof {
             Proof::Recorded => {}
             Proof::Matched(h) => matched.push((p.fid.clone(), h)),
             Proof::Differs => {
@@ -328,6 +343,16 @@ pub fn plan_reclaim(
             .entry(p.row.trip.clone())
             .or_default()
             .push(format!("{}/{}/{}", p.row.person, p.row.camera, p.row.base));
+    }
+    if let Some(last) = placed.last() {
+        on(WipeProgress {
+            phase: WipePhase::Match,
+            done: count,
+            total: count,
+            label: base_of(last.card),
+            bytes_done,
+            bytes_total,
+        });
     }
 
     if !matched.is_empty() {

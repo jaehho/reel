@@ -1510,15 +1510,15 @@ fn the_reclaims_matching_bar_ends_at_the_bytes_it_hashed() {
     ));
     fs::write(c.ledger_path(), rows).unwrap();
 
-    let mut seen: Vec<(u64, u64)> = Vec::new();
+    let mut seen: Vec<(u64, u64, u64, u64)> = Vec::new();
     reel_core::plan_reclaim(&c, None, true, |p| {
         if matches!(p.phase, WipePhase::Match) {
-            seen.push((p.bytes_done, p.bytes_total));
+            seen.push((p.done, p.total, p.bytes_done, p.bytes_total));
         }
     })
     .unwrap();
-    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "{seen:?}");
-    assert_eq!(seen.last(), Some(&(1_300_000, 1_300_000)));
+    assert!(seen.windows(2).all(|w| w[0].2 <= w[1].2), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(2, 2, 1_300_000, 1_300_000)));
 }
 
 #[test]
