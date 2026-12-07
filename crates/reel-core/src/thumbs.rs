@@ -26,6 +26,10 @@ pub fn ensure_poster(cfg: &Config, clip: &Path, fileid: &str) -> Option<PathBuf>
     if nonempty_file(&out) {
         return Some(out);
     }
+    // An archived clip has no file left; only the cache could answer for it.
+    if !clip.is_file() {
+        return None;
+    }
     std::fs::create_dir_all(out.parent()?).ok()?;
 
     // A still image (a panorama photo) is a single frame: an input `-ss` — even 0s

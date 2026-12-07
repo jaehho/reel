@@ -2,8 +2,8 @@
 //! fresh Config from the environment so the GUI honours the same env knobs.
 
 use reel_core::{
-    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, Config, Contributor, CutProgress,
-    CutResult, DeletePreview, DeleteResult, DupProgress, DupReport, DupResolution,
+    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, CloudClip, Config, Contributor,
+    CutProgress, CutResult, DeletePreview, DeleteResult, DupProgress, DupReport, DupResolution,
     DupResolveResult, ImportProgress, ImportResult, Mark, MoveResult, Playlist, PullProgress,
     PullResult, PushProgress, PushResult, ReclaimPlan, ReclaimResult, RecopyResult, Sharee,
     StillResult, SyncActions, SyncPlan, SyncProgress, SyncResult, TimelineResult, Trip, TripShare,
@@ -590,6 +590,18 @@ pub async fn sync_status(trip: String, refresh: bool) -> Result<TripSync, String
     {
         Ok(result) => result,
         Err(join) => Err(format!("sync status failed: {join}")),
+    }
+}
+
+/// A trip's clips in the cloud and not here, with their poster keys, for looking
+/// through an archived trip (#17). Off the UI thread, since it walks the trip and
+/// reads the ledger; network-free.
+#[tauri::command]
+pub async fn cloud_clips(trip: String) -> Result<Vec<CloudClip>, String> {
+    let cfg = Config::from_env();
+    match tauri::async_runtime::spawn_blocking(move || reel_core::cloud_clips(&cfg, &trip)).await {
+        Ok(result) => result,
+        Err(join) => Err(format!("cloud clips failed: {join}")),
     }
 }
 

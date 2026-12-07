@@ -11,9 +11,13 @@
 //! operation on the first miss, so raw is never freed unless it's recoverable.
 
 use crate::config::Config;
+use crate::ledger::Ledger;
 use crate::media::masters_in;
-use crate::model::{ArchivePlan, ArchiveProgress, ArchiveResult};
+use crate::model::{ArchivePhase, ArchivePlan, ArchiveProgress, ArchiveResult};
+use crate::organize::row_rel;
 use crate::rclone;
+use crate::sync::rel_of;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,6 +147,7 @@ fn all_in_cloud(
     let ok = rclone::stream(args, |v| {
         let s = &v["stats"];
         on(ArchiveProgress {
+            phase: ArchivePhase::Verify,
             done: s["checks"].as_u64().unwrap_or(0),
             total: s["totalChecks"].as_u64().unwrap_or(0),
         });
@@ -196,6 +201,43 @@ fn verified_raw_dirs(
     Ok(freeable)
 }
 
+/// Make sure the poster cache holds a picture of every clip of the trip the
+/// ledger knows, before archive frees them, so the archived trip's footage can
+/// still be looked through (#17): the cache is keyed by content id and outlives
+/// the files. A poster some view already drew is a cache hit; one ffmpeg can't
+/// make leaves that clip's tile blank and the archive goes on. A clip with no
+/// ledger row (a friend's) has no id to find its poster by afterwards.
+fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(ArchiveProgress)) {
+    let ledger = Ledger::load(&cfg.ledger_path());
+    let ids: HashMap<String, &str> = ledger
+        .rows
+        .iter()
+        .filter(|r| r.trip == trip)
+        .map(|r| (row_rel(&r.person, &r.camera, &r.base), r.id.as_str()))
+        .collect();
+    let clips: Vec<(PathBuf, &str)> = raw_dirs(dir)
+        .iter()
+        .flat_map(|d| masters_in(d))
+        .filter_map(|m| {
+            let id = *ids.get(&rel_of(&m, dir)?)?;
+            Some((m, id))
+        })
+        .collect();
+    for (i, (master, id)) in clips.iter().enumerate() {
+        on(ArchiveProgress {
+            phase: ArchivePhase::Posters,
+            done: i as u64,
+            total: clips.len() as u64,
+        });
+        let _ = crate::thumbs::ensure_poster(cfg, master, id);
+    }
+    on(ArchiveProgress {
+        phase: ArchivePhase::Posters,
+        done: clips.len() as u64,
+        total: clips.len() as u64,
+    });
+}
+
 /// The masters inside a set of dirs, for the count in the result.
 fn masters_within(dir: &Path, dirs: &[PathBuf]) -> usize {
     masters_in(dir)
@@ -228,10 +270,12 @@ pub fn plan_archive(
 pub fn commit_archive(
     cfg: &Config,
     trip: &str,
-    on: impl FnMut(ArchiveProgress),
+    mut on: impl FnMut(ArchiveProgress),
 ) -> Result<ArchiveResult, String> {
     let (dir, _) = trip_masters(cfg, trip)?;
-    let dirs = verified_raw_dirs(cfg, trip, &dir, on)?;
+    // Posters first, so nothing lands between the cloud check and the freeing.
+    keep_posters(cfg, trip, &dir, &mut on);
+    let dirs = verified_raw_dirs(cfg, trip, &dir, &mut on)?;
     let masters = masters_within(&dir, &dirs);
 
     let mut freed = 0u64;

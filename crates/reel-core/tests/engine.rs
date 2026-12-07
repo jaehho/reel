@@ -2291,6 +2291,193 @@ fn share_of_a_clip_the_cloud_already_holds_from_another_computer_succeeds() {
     assert_eq!((r.files, r.uploaded), (1, 0), "nothing went up again");
 }
 
+/// An archived trip still lists its clips in the cloud, in capture order, with the
+/// content ids that key their cached posters, so the dashboard can show its
+/// footage with nothing coming back down (#17).
+#[test]
+fn an_archived_trip_lists_its_cloud_clips_in_capture_order_with_their_poster_keys() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived listing test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card.with_file_name("GX010002.MP4"), 0xA2, 2_000_000, FIRST);
+    touch(&card, 0xA1, 2_000_000, FIRST + 60);
+    reel_core::import_window(&c, "bali", FIRST, FIRST + 60, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+
+    let ledger = Ledger::load(&c.ledger_path());
+    let id = |name: &str| {
+        ledger
+            .rows
+            .iter()
+            .find(|r| r.base == name)
+            .map(|r| r.id.clone())
+    };
+    let want = vec![
+        ("GX010002.MP4".to_string(), id("GX010002.MP4"), Some(FIRST)),
+        (
+            "GX010001.MP4".to_string(),
+            id("GX010001.MP4"),
+            Some(FIRST + 60),
+        ),
+    ];
+    let listed = || {
+        reel_core::cloud_clips(&c, "bali")
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.item.name, k.fileid, k.captured))
+            .collect::<Vec<_>>()
+    };
+    assert!(want.iter().all(|(_, id, _)| id.is_some()));
+    assert_eq!(
+        listed(),
+        want,
+        "from the baseline, before any cloud listing"
+    );
+    assert_eq!(card_in_cloud(&c, "bali"), 2);
+    reel_core::sync_status(&c, "bali", true).expect("cloud listing ok");
+    assert_eq!(listed(), want, "from the cached cloud listing");
+    assert_eq!(card_in_cloud(&c, "bali"), 2);
+}
+
+/// The dashboard card's "N in cloud" for `trip`.
+fn card_in_cloud(c: &Config, trip: &str) -> usize {
+    list_trips(c)
+        .into_iter()
+        .find(|t| t.name == trip)
+        .map(|t| t.sync.cloud_only)
+        .unwrap()
+}
+
+/// One clip imported into `bali` from a card, shared and archived, on a fresh
+/// computer sharing into `cloud`; `before_share` runs between import and Share.
+fn archive_one_clip(d: &Path, cloud: &Path, before_share: impl FnOnce(&Config)) -> Config {
+    let (c, card) = another_computer(d, cloud);
+    touch(&card, 0xA1, 2_000_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    before_share(&c);
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    c
+}
+
+/// A cloud listing taken before a Share (a Sync while the trip's cloud folder was
+/// still empty) kept counting the shared clips as gone, since only a live listing
+/// rewrote it: the archived trip read "0 in cloud" and listed nothing.
+#[test]
+fn an_archived_trip_still_lists_clips_shared_after_its_cloud_was_listed_empty() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping stale listing test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |c| {
+        reel_core::sync_status(c, "bali", true).expect("listing of an empty cloud ok");
+    });
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(card_in_cloud(&c, "bali"), 1);
+}
+
+/// A trip archived by the old script, or one whose state folder was lost, has no
+/// baseline or cloud listing; the ledger still knows the clips archive freed.
+#[test]
+fn an_archived_trip_with_no_sync_records_lists_the_clips_its_ledger_knows() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping no-records test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    fs::remove_file(c.base_path("bali")).unwrap();
+    let _ = fs::remove_file(c.cloud_cache_path("bali"));
+    let clips = reel_core::cloud_clips(&c, "bali").unwrap();
+    assert_eq!(clips.len(), 1);
+    assert!(clips[0].fileid.is_some() && clips[0].captured == Some(FIRST));
+    assert_eq!(card_in_cloud(&c, "bali"), 1);
+}
+
+/// An archived trip renamed offline: until the rename replays, its footage is in
+/// the cloud under the old name. The card, the trip's footage and the Sync panel
+/// that Restore opens must count it alike, or Restore opens a panel with nothing
+/// to restore.
+#[test]
+fn an_archived_trip_renamed_offline_offers_restore_where_it_lists_its_clips() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping renamed archive test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    let mut c_off = c.clone();
+    c_off.remote = "reel_absent_remote_z:cloud".into();
+    reel_core::rename_trip(&c_off, "bali", "flores").expect("rename queued offline");
+
+    assert_eq!(card_in_cloud(&c, "flores"), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "flores").unwrap().len(), 1);
+    for refresh in [false, true] {
+        let s = reel_core::sync_status(&c, "flores", refresh).unwrap();
+        assert_eq!(
+            s.cloud_only.len(),
+            1,
+            "Sync offers it back (refresh {refresh})"
+        );
+    }
+}
+
+/// A baseline file left empty (a prune of a trip archived by the old script) is
+/// no record of the cloud either; the ledger still knows what archive freed.
+#[test]
+fn an_archived_trip_with_an_empty_baseline_lists_the_clips_its_ledger_knows() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping empty baseline test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    fs::write(c.base_path("bali"), "").unwrap();
+    let _ = fs::remove_file(c.cloud_cache_path("bali"));
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(card_in_cloud(&c, "bali"), 1);
+}
+
+/// Archive keeps a poster of each clip it frees, so the trip's footage can be
+/// looked through afterwards, whether or not a view had drawn it before.
+#[test]
+fn archive_keeps_a_poster_of_every_clip_it_frees() {
+    if !have_rclone() || !have_ffmpeg() {
+        eprintln!("rclone or ffmpeg not found; skipping archive poster test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (c, card) = another_computer(d.path(), &d.path().join("cloud"));
+    fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=15:duration=2")
+        .args(["-pix_fmt", "yuv420p", "-f", "mp4"])
+        .arg(&card)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(made, "ffmpeg should synth a test clip");
+    File::options()
+        .write(true)
+        .open(&card)
+        .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(FIRST as u64)))
+        .unwrap();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    let id = Ledger::load(&c.ledger_path()).rows[0].id.clone();
+    let poster = reel_core::thumbs::poster_path(&c, &id);
+    assert!(!poster.exists(), "no view drew it");
+
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    assert!(poster.is_file(), "archive kept its poster");
+}
+
 /// rclone's output for `rclone <args>`, which must succeed.
 fn rclone_out(args: &[&str]) -> Vec<u8> {
     let out = std::process::Command::new("rclone")

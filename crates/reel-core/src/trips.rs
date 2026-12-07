@@ -158,6 +158,19 @@ fn archived_flag(dir: &Path) -> bool {
     )
 }
 
+/// Whether the trip at `dir`, holding `masters` masters, reads as archived, as
+/// `derive_state` decides it (the counts it takes for the other states don't
+/// change this one).
+pub(crate) fn reads_archived(dir: &Path, masters: usize) -> bool {
+    derive_state(
+        archived_flag(dir),
+        masters,
+        0,
+        count_clips(&dir.join("clips")),
+        0,
+    ) == TripState::Archived
+}
+
 fn derive_state(
     archived: bool,
     masters: usize,
@@ -304,7 +317,14 @@ fn build_trip(cfg: &Config, dir: &Path, ledger: &Ledger) -> Trip {
     } else {
         (cover, start, end)
     };
-    let sync = crate::sync::brief(cfg, &name, &masters_v, dir);
+    let sync = crate::sync::brief(
+        cfg,
+        &name,
+        &masters_v,
+        dir,
+        ledger,
+        state == TripState::Archived,
+    );
     let shared_with = crate::share::cached_shares(cfg, &name);
     Trip {
         name,

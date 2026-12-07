@@ -200,6 +200,7 @@ fn main() {
             commands::cloud_contributors,
             commands::pull_person,
             commands::sync_status,
+            commands::cloud_clips,
             commands::sync_trip,
             commands::sync_all,
             commands::sync_plan,

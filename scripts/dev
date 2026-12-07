@@ -8,10 +8,12 @@
 #   scripts/dev up                 build, then broadwayd, the bus and the app
 #   scripts/dev url                the address of the page that shows the window; open it
 #                                  in a browser (Broadway serves one viewer at a time)
-#   scripts/dev seed [--unproven]  a fake card with two sessions, the first imported into
+#   scripts/dev seed [--unproven] [--archived]
+#                                  a fake card with two sessions, the first imported into
 #                                  `bali` and shared to the dev cloud; --unproven drops the
 #                                  hashes the import recorded, as for clips from before
-#                                  hashing. REEL_SEED_MB sets each clip's size (default 32)
+#                                  hashing; --archived archives bali. REEL_SEED_MB sets
+#                                  each clip's size (default 32)
 #   scripts/dev snap FILE.png [X,Y|WAIT_MS ...]
 #                                  the window as a PNG through headless Chrome, after
 #                                  clicking each X,Y (page pixels) or waiting WAIT_MS in turn

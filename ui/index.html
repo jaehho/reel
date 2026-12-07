@@ -175,6 +175,25 @@
       </form>
     </dialog>
 
+    <!-- An archived trip's footage, read-only: the pictures the poster cache kept,
+         by capture time. Nothing plays until the trip is restored (#17). -->
+    <dialog id="shelf-dialog" class="dialog shelf" aria-labelledby="shelf-title">
+      <form method="dialog" class="import-form">
+        <div class="dialog-head">
+          <h2 class="dialog-title" id="shelf-title"></h2>
+          <p class="dialog-meta" id="shelf-meta"></p>
+        </div>
+        <div class="shelf-grid" id="shelf-grid" role="group" tabindex="0" aria-label="Clips in the cloud"></div>
+        <p class="dialog-error" id="shelf-error" role="alert" hidden></p>
+        <div class="dialog-foot">
+          <button class="btn ghost" type="button" id="shelf-close" autofocus>Close</button>
+          <button class="btn primary" type="button" id="shelf-restore">
+            <span class="btn-ico" aria-hidden="true">↓</span> Restore
+          </button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- Pull from the cloud: contributors you can bring into a trip -->
     <dialog id="pull-dialog" class="dialog" aria-labelledby="pull-title">
       <form method="dialog" class="import-form">
