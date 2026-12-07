@@ -98,7 +98,7 @@ pub fn captured_at(p: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-const CHUNK: u64 = 4 * 1024 * 1024;
+pub(crate) const CHUNK: u64 = 4 * 1024 * 1024;
 
 /// Stable content id that survives renames without reading whole files: the byte
 /// size plus a sha1 of (size + first 4 MiB + last 4 MiB). Constant ~8 MiB read
@@ -119,12 +119,19 @@ pub fn fileid_of(p: &Path) -> io::Result<String> {
         head.clone()
     };
 
+    Ok(fileid_from(size, &head, &tail))
+}
+
+/// The content id of a file of `size` bytes whose first and last `CHUNK` bytes are
+/// `head` and `tail` (both its whole bytes when it is no longer than `CHUNK`), so a
+/// file read some other way, as from the cloud, gets the id `fileid_of` gives.
+pub(crate) fn fileid_from(size: u64, head: &[u8], tail: &[u8]) -> String {
     let mut h = Sha1::new();
     h.update(size.to_string().as_bytes());
     h.update([0u8]);
-    h.update(&head);
-    h.update(&tail);
-    Ok(format!("{}-{}", size, hex::encode(h.finalize())))
+    h.update(head);
+    h.update(tail);
+    format!("{}-{}", size, hex::encode(h.finalize()))
 }
 
 /// A cheap thumbnail-cache id from a single stat — no content read. Unlike

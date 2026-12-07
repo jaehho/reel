@@ -3,6 +3,7 @@
 //! for the configured remote. Used by `push` (copy + verify) and `wipe` (the
 //! pre-delete cloud check).
 
+use crate::media::{fileid_from, CHUNK};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
@@ -87,6 +88,40 @@ pub fn lsjson(path: &str) -> Result<Vec<Value>, String> {
         ));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("couldn't read cloud listing: {e}"))
+}
+
+/// The content id (`media::fileid_of`'s) of the cloud file at `path`, from two
+/// ranged reads of at most 4 MiB each, never the whole file. `None` when it can't
+/// be listed or read.
+pub fn fileid_at(path: &str) -> Option<String> {
+    let size = lsjson(path).ok()?.first()?["Size"].as_u64()?;
+    let n = CHUNK.min(size);
+    let head = cat_range(path, 0, n)?;
+    let tail = if size > CHUNK {
+        cat_range(path, size - n, n)?
+    } else {
+        head.clone()
+    };
+    Some(fileid_from(size, &head, &tail))
+}
+
+/// `count` bytes of the cloud file at `path` from `offset`; `None` unless all of
+/// them came back.
+fn cat_range(path: &str, offset: u64, count: u64) -> Option<Vec<u8>> {
+    let out = Command::new("rclone")
+        .args([
+            "cat",
+            "--offset",
+            &offset.to_string(),
+            "--count",
+            &count.to_string(),
+            path,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    (out.status.success() && out.stdout.len() as u64 == count).then_some(out.stdout)
 }
 
 /// rclone reads `name:path` as a configured remote and a plain path as local.
