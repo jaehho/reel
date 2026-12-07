@@ -543,9 +543,10 @@ main {
 .trip.is-archived .cover-wrap.browsable:focus-visible {
   opacity: 1;
 }
+/* Drawn inside the cover: the card clips anything outside it. */
 .cover-wrap.browsable:focus-visible {
-  outline: none;
-  box-shadow: var(--ring);
+  outline: 2px solid var(--text);
+  outline-offset: -4px;
 }
 @media (prefers-reduced-motion: reduce) {
   .archived-caret {

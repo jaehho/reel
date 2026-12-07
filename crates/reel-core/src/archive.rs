@@ -201,18 +201,13 @@ fn verified_raw_dirs(
     Ok(freeable)
 }
 
-/// Make sure the poster cache holds a picture of every clip the ledger knows in
-/// `dirs`, before they are freed, so the archived trip's footage can still be
-/// looked through (#17): the cache is keyed by content id and outlives the files.
-/// A poster some view already drew is a cache hit; one ffmpeg can't make leaves
-/// that clip's tile blank and the archive goes on.
-fn keep_posters(
-    cfg: &Config,
-    trip: &str,
-    dir: &Path,
-    dirs: &[PathBuf],
-    on: &mut impl FnMut(ArchiveProgress),
-) {
+/// Make sure the poster cache holds a picture of every clip of the trip the
+/// ledger knows, before archive frees them, so the archived trip's footage can
+/// still be looked through (#17): the cache is keyed by content id and outlives
+/// the files. A poster some view already drew is a cache hit; one ffmpeg can't
+/// make leaves that clip's tile blank and the archive goes on. A clip with no
+/// ledger row (a friend's) has no id to find its poster by afterwards.
+fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(ArchiveProgress)) {
     let ledger = Ledger::load(&cfg.ledger_path());
     let ids: HashMap<String, &str> = ledger
         .rows
@@ -220,7 +215,7 @@ fn keep_posters(
         .filter(|r| r.trip == trip)
         .map(|r| (row_rel(&r.person, &r.camera, &r.base), r.id.as_str()))
         .collect();
-    let clips: Vec<(PathBuf, &str)> = dirs
+    let clips: Vec<(PathBuf, &str)> = raw_dirs(dir)
         .iter()
         .flat_map(|d| masters_in(d))
         .filter_map(|m| {
@@ -236,6 +231,11 @@ fn keep_posters(
         });
         let _ = crate::thumbs::ensure_poster(cfg, master, id);
     }
+    on(ArchiveProgress {
+        phase: ArchivePhase::Posters,
+        done: clips.len() as u64,
+        total: clips.len() as u64,
+    });
 }
 
 /// The masters inside a set of dirs, for the count in the result.
@@ -273,9 +273,10 @@ pub fn commit_archive(
     mut on: impl FnMut(ArchiveProgress),
 ) -> Result<ArchiveResult, String> {
     let (dir, _) = trip_masters(cfg, trip)?;
+    // Posters first, so nothing lands between the cloud check and the freeing.
+    keep_posters(cfg, trip, &dir, &mut on);
     let dirs = verified_raw_dirs(cfg, trip, &dir, &mut on)?;
     let masters = masters_within(&dir, &dirs);
-    keep_posters(cfg, trip, &dir, &dirs, &mut on);
 
     let mut freed = 0u64;
     for d in &dirs {

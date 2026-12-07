@@ -125,6 +125,8 @@ fn test_pattern(path: &Path, hue: usize) -> bool {
         .args([
             "-vf",
             &format!("hue=h={hue}"),
+            "-pix_fmt",
+            "yuv420p",
             "-movflags",
             "+faststart",
             "-f",
