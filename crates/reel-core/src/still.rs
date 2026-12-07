@@ -153,7 +153,16 @@ fn write_frame(master: &Path, t: f64, out: &Path) -> Result<(), String> {
             .to_string();
         return Err(format!("couldn't grab that frame: {why}"));
     }
-    fs::rename(&tmp, out).map_err(|e| format!("couldn't save the still: {e}"))
+    // Synced before its name, as a still that exists is never made again: an
+    // empty file left by a power cut would be shared as the picture.
+    let save = |e: std::io::Error| format!("couldn't save the still: {e}");
+    let f = fs::File::open(&tmp).map_err(save)?;
+    crate::durable::sync_file(&f, &tmp).map_err(save)?;
+    fs::rename(&tmp, out).map_err(save)?;
+    if let Some(dir) = out.parent() {
+        let _ = crate::durable::sync_dir(dir);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
