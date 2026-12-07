@@ -369,7 +369,10 @@ pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
 
     // Baseline + cloud cache for this trip leave with it.
     let _ = std::fs::remove_file(cfg.base_path(trip));
-    let _ = std::fs::remove_file(cfg.cloud_cache_path(trip));
+    {
+        let _listing = crate::store::listing_guard();
+        let _ = std::fs::remove_file(cfg.cloud_cache_path(trip));
+    }
 
     // Cloud: only your own subtree of this trip, and only if it was up there.
     let mut in_cloud = 0usize;

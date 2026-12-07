@@ -417,10 +417,24 @@ pub fn save_cloud_cache(path: &Path, checked: i64, files: &FileSet) -> io::Resul
     write_atomic(path, &s)
 }
 
-/// Edit a cached cloud listing under the state lock, keeping when it was listed.
-/// A trip never listed has no cache to edit.
+/// Held by a live cloud listing from before its fetch until it is saved, and by
+/// every op that edits, moves or deletes a cached listing. An op's edit then lands
+/// after a listing begun before the op's upload or delete instead of under it: a
+/// listing saved whole over a Share's note put the shared clips back to "gone"
+/// (#69). One lock for every trip, since listings run one at a time anyway (the
+/// all-trips check walks them in turn). It spans a network fetch, so never take
+/// `state_guard` first and then this.
+static LISTING_LOCK: Mutex<()> = Mutex::new(());
+
+/// Take the listing lock, ignoring poisoning as [`state_guard`] does.
+pub fn listing_guard() -> MutexGuard<'static, ()> {
+    LISTING_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Edit a cached cloud listing under the listing lock, keeping when it was
+/// listed. A trip never listed has no cache to edit.
 fn update_cloud_cache(path: &Path, f: impl FnOnce(&mut FileSet)) {
-    let _g = state_guard();
+    let _g = listing_guard();
     let cache = load_cloud_cache(path);
     if let Some(checked) = cache.checked {
         let mut files = cache.files;
@@ -452,33 +466,6 @@ pub fn note_in_cloud_cache(path: &Path, rows: &[(String, u64)]) {
             files.insert(rel, *size);
         }
     });
-}
-
-/// Save `fetched`, a live listing taken at `checked`, as the cached one, keeping
-/// what ops noted in or dropped from the cache while it was fetched (`before` is
-/// the cache as it stood when the fetch began), and return what was saved. Saved
-/// whole, a listing begun before a Share finished put the shared clips back to
-/// "gone" until the next one (#69).
-pub fn save_cloud_listing(
-    path: &Path,
-    before: &CloudCache,
-    checked: i64,
-    mut fetched: FileSet,
-) -> FileSet {
-    let _g = state_guard();
-    let now = load_cloud_cache(path);
-    for (rel, &size) in &now.files.files {
-        if before.files.get(rel) != Some(size) {
-            fetched.insert(rel, size);
-        }
-    }
-    for rel in before.files.files.keys() {
-        if !now.files.contains(rel) {
-            fetched.remove(rel);
-        }
-    }
-    let _ = save_cloud_cache(path, checked, &fetched);
-    fetched
 }
 
 /// Write `body` to `path` through a temp sibling + rename, so a reader never sees

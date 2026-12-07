@@ -7319,21 +7319,21 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     assert!(pl.watched.is_empty());
 }
 
-/// Move carries a shared clip's size in the cloud into the trip it joins. It took
-/// the local file's size instead, so a local change made after the Share read as
-/// in sync from the cached listing, and only a refresh found it (#68).
-#[test]
-fn a_moved_clip_keeps_the_size_its_cloud_copy_has() {
-    if !have_rclone() {
-        eprintln!("rclone not found; skipping moved size test");
-        return;
-    }
+/// Move carries a shared clip's size in the cloud into the trip it joins, from
+/// the source trip's cached listing or its baseline. It took the local file's
+/// size instead, so a local change made after the Share read as in sync from the
+/// cached listing, and only a refresh found it (#68).
+fn a_moved_clip_keeps_its_cloud_size(only_the_listing_knows: bool) {
     let d = tempfile::tempdir().unwrap();
     let cloud = d.path().join("cloud");
     let (c, card) = another_computer(d.path(), &cloud);
     touch(&card, 0xA1, 2_000_000, FIRST);
     reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
     reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    if only_the_listing_knows {
+        reel_core::sync_status(&c, "bali", true).expect("bali listed");
+        fs::write(c.base_path("bali"), "").unwrap();
+    }
     fs::create_dir_all(cloud.join("java")).unwrap();
     reel_core::sync_status(&c, "java", true).expect("java's empty cloud listed");
     let copy = recorded_copy(&c, &card);
@@ -7356,34 +7356,56 @@ fn a_moved_clip_keeps_the_size_its_cloud_copy_has() {
     }
 }
 
-/// A cloud listing saved after a slow fetch keeps what an op noted in or dropped
-/// from the cached listing while the fetch ran. Saved whole, a listing begun
-/// before a Share finished counted the shared clips as gone again (#69).
 #[test]
-fn a_cloud_listing_keeps_the_edits_made_while_it_was_fetched() {
-    use reel_core::store::{
-        forget_in_cloud_cache, load_cloud_cache, note_in_cloud_cache, save_cloud_cache,
-        save_cloud_listing, FileSet,
-    };
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("bali.cloud");
-    let mut listed = FileSet::default();
-    listed.insert("jaeho/dji/A.MP4", 10);
-    listed.insert("jaeho/dji/B.MP4", 20);
-    save_cloud_cache(&p, 1, &listed).unwrap();
-    let before = load_cloud_cache(&p);
-    // A Share and a delete land while the next listing is in flight, which saw
-    // neither.
-    note_in_cloud_cache(&p, &[("jaeho/dji/C.MP4".into(), 30)]);
-    forget_in_cloud_cache(&p, &["jaeho/dji/B.MP4".into()]);
+fn a_moved_clip_keeps_the_cloud_size_its_trips_baseline_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping moved size test");
+        return;
+    }
+    a_moved_clip_keeps_its_cloud_size(false);
+}
 
-    let merged = save_cloud_listing(&p, &before, 2, listed);
-    let saved = load_cloud_cache(&p);
-    assert_eq!(saved.checked, Some(2));
-    assert_eq!(saved.files.files, merged.files);
-    let want = [
-        ("jaeho/dji/A.MP4".to_string(), 10),
-        ("jaeho/dji/C.MP4".to_string(), 30),
-    ];
-    assert_eq!(merged.files.into_iter().collect::<Vec<_>>(), want);
+#[test]
+fn a_moved_clip_keeps_the_cloud_size_its_trips_listing_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping moved size test");
+        return;
+    }
+    a_moved_clip_keeps_its_cloud_size(true);
+}
+
+/// A Share's note in the cached listing waits for a listing in flight and lands
+/// after it, whether the trip was listed before or not. Saved over the note, the
+/// listing put the shared clips back to "gone" until the next one; with no listing
+/// before, the note found nothing to edit (#69).
+#[test]
+fn a_share_noted_during_a_cloud_listing_lands_after_it() {
+    use reel_core::store::{
+        listing_guard, load_cloud_cache, note_in_cloud_cache, save_cloud_cache, FileSet,
+    };
+    for listed_before in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bali.cloud");
+        let mut listed = FileSet::default();
+        listed.insert("jaeho/dji/A.MP4", 10);
+        if listed_before {
+            save_cloud_cache(&p, 1, &listed).unwrap();
+        }
+        let fetching = listing_guard();
+        let share = {
+            let p = p.clone();
+            std::thread::spawn(move || note_in_cloud_cache(&p, &[("jaeho/dji/C.MP4".into(), 30)]))
+        };
+        std::thread::sleep(Duration::from_millis(200)); // the Share's note is waiting
+        save_cloud_cache(&p, 2, &listed).unwrap(); // the listing, which missed C, lands
+        drop(fetching);
+        share.join().unwrap();
+        let saved = load_cloud_cache(&p);
+        assert_eq!(
+            saved.files.get("jaeho/dji/C.MP4"),
+            Some(30),
+            "listed before: {listed_before}"
+        );
+        assert_eq!(saved.files.get("jaeho/dji/A.MP4"), Some(10));
+    }
 }
