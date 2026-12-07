@@ -1133,9 +1133,7 @@ pub fn build_timeline(cfg: &Config, trip: &str) -> Result<TimelineResult, String
         // exactly and stands in frame-for-frame — the only reason it's safe to hand
         // Kdenlive as a proxy at all. It's also all-intra, so the timeline scrubs on
         // it rather than walking a GOP per seek.
-        let proxy = dir
-            .join(".proxies")
-            .join(format!("{}.mp4", crate::media::rel_stem(&s.master, &dir)));
+        let proxy = crate::media::proxy_path(&s.master, &dir);
         sources.push(Source {
             master: s.master.clone(),
             name: s.name.clone(),

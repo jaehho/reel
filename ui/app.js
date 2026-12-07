@@ -2296,7 +2296,8 @@ async function openClipPreview(c) {
     proxied: !!c.proxied,
     hasProxy: !!c.hasProxy,
     stub: false, // loadClip's health probe flags what can't play
-    photo: c.photo ?? /\.(jpe?g|png|heic|webp)$/i.test(name),
+    // The engine's PHOTO_EXT (media.rs), for a caller that doesn't say.
+    photo: c.photo ?? /\.(jpe?g|png|heic|heif|webp|dng)$/i.test(name),
     person: c.person || "",
     mine: c.mine ?? true,
   };

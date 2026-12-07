@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::durable;
 use crate::import::{held_names, named_alike, number_in, numbered, MAX_SAME_NAME};
 use crate::ledger::Ledger;
-use crate::media::{fileid_of, masters_in, native_proxy_of, rel_stem, under};
+use crate::media::{fileid_of, masters_in, native_proxy_of, proxy_path, rel_stem, under};
 use crate::model::{Mark, MoveResult};
 use crate::rclone;
 use crate::review::{read_marks, update_marks, write_marks};
@@ -259,20 +259,13 @@ fn move_sidecars(master_src: &Path, master_dst: &Path, lib: &Path) {
     }
 }
 
-/// Move a master's cached review proxy, if one was built, from its `rel_stem` in
-/// the source to the one it has in the destination (the same unless the move
-/// gave it a numbered name). Returns whether one moved (unused today, handy
-/// later).
-fn move_cached_proxy(src_dir: &Path, dst_dir: &Path, stem: &str, new_stem: &str) -> bool {
-    let from = src_dir.join(".proxies").join(format!("{stem}.mp4"));
+/// Move a master's cached review proxy, if one was built, from its name in the
+/// source trip to the one it has in the destination (the same unless the move
+/// gave it a numbered name).
+fn move_cached_proxy(p: &Plan, dst_dir: &Path) {
+    let from = proxy_path(&p.master_src, &p.src_dir);
     if from.is_file() {
-        let _ = relocate(
-            &from,
-            &dst_dir.join(".proxies").join(format!("{new_stem}.mp4")),
-        );
-        true
-    } else {
-        false
+        let _ = relocate(&from, &proxy_path(&p.master_dst, dst_dir));
     }
 }
 
@@ -489,7 +482,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
             continue; // leave everything else consistent; just don't count it
         }
         move_sidecars(&p.master_src, &p.master_dst, &cfg.lib);
-        move_cached_proxy(&p.src_dir, &dst_dir, &p.stem, &p.new_stem);
+        move_cached_proxy(p, &dst_dir);
         clips += move_cut_clips(&p.src_dir, &dst_dir, &p.stem, &p.new_stem, &cfg.lib);
         let new_base = p
             .master_dst

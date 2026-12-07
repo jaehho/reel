@@ -319,6 +319,8 @@ pub struct DupCopy {
     pub in_cloud: bool,
     /// Under your own folder (`REEL_USER`).
     pub mine: bool,
+    /// A photo, which the preview shows as a still.
+    pub photo: bool,
     /// Absolute local path when `local`, so the UI can preview it; `None` for a
     /// cloud-only copy.
     pub path: Option<String>,

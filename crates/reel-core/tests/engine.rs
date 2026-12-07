@@ -7383,3 +7383,41 @@ fn a_heic_photo_gets_a_jpeg_proxy_and_a_jpeg_needs_none() {
     );
     assert_eq!(reel_core::ensure_proxy(&c, "trip", &jpeg).unwrap(), jpeg);
 }
+
+/// A photo's JPEG proxy moves with it and goes when it is deleted, and never takes
+/// the name of a Live Photo's video proxy beside it: delete and Move knew only
+/// video proxies, so a deleted HEIC removed its MOV's proxy and left its own.
+#[test]
+fn a_photos_proxy_moves_and_goes_with_it_and_spares_its_live_videos() {
+    use reel_core::media::proxy_path;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let (bali, java) = (make_trip(&lib, "bali"), make_trip(&lib, "java"));
+    let (moved, gone, live) = (
+        bali.join("jaeho/phone/IMG_0001.HEIC"),
+        bali.join("jaeho/phone/IMG_0002.HEIC"),
+        bali.join("jaeho/phone/IMG_0002.MOV"),
+    );
+    for (i, m) in [&moved, &gone, &live].into_iter().enumerate() {
+        touch(m, i as u8, 1000, FIRST);
+        touch(&proxy_path(m, &bali), 0xC0 + i as u8, 100, FIRST);
+    }
+    assert_ne!(proxy_path(&gone, &bali), proxy_path(&live, &bali));
+
+    let r = reel_core::move_clips(&c, &[moved.display().to_string()], "java").unwrap();
+    assert_eq!(r.moved, 1);
+    let there = java.join("jaeho/phone/IMG_0001.HEIC");
+    assert!(
+        proxy_path(&there, &java).is_file(),
+        "the proxy moved with it"
+    );
+    assert!(!proxy_path(&moved, &bali).exists());
+
+    reel_core::delete_clips(&c, &[gone.display().to_string()]).expect("delete ok");
+    assert!(!proxy_path(&gone, &bali).exists(), "its proxy went with it");
+    assert!(
+        proxy_path(&live, &bali).is_file(),
+        "the Live Photo's video kept its own"
+    );
+}

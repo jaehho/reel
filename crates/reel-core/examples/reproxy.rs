@@ -61,7 +61,8 @@ fn main() {
 
         let mut hit: HashSet<String> = HashSet::new();
         for master in masters {
-            let name = format!("{}.mp4", reel_core::media::rel_stem(&master, &dir));
+            let proxy = reel_core::media::proxy_path(&master, &dir);
+            let name = proxy.file_name().unwrap().to_string_lossy().into_owned();
             if !cached.contains(&name) {
                 continue;
             }

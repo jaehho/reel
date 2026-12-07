@@ -22,7 +22,7 @@
 
 use crate::config::Config;
 use crate::media::{
-    is_photo, native_proxy_of, proxy_ext, quick_fileid, rel_stem, shown_as_is, under,
+    is_photo, native_proxy_of, proxy_ext, proxy_path, quick_fileid, shown_as_is, under,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,11 +50,7 @@ pub fn ensure_proxy(cfg: &Config, trip: &str, master: &Path) -> Result<PathBuf, 
     if shown_as_is(master) {
         return Ok(master.to_path_buf());
     }
-    let dir = cfg.lib.join(trip);
-    let out =
-        dir.join(".proxies")
-            .join(format!("{}.{}", rel_stem(master, &dir), proxy_ext(master)));
-    build(master, &out)
+    build(master, &proxy_path(master, &cfg.lib.join(trip)))
 }
 
 /// A card-preview proxy for a clip still on the card, cached by content id under
@@ -99,11 +95,23 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .status()
         .is_ok_and(|s| s.success());
     if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
-        std::fs::rename(&tmp, out).map_err(|e| format!("couldn't keep the proxy: {e}"))?;
-        return Ok(out.to_path_buf());
+        return publish(&tmp, out);
     }
     let _ = std::fs::remove_file(&tmp);
     Err(format!("ffmpeg couldn't read {}", master.display()))
+}
+
+/// Give a built proxy its name once it is on disk, so a power cut can't leave an
+/// empty file there that every later call takes for a built one.
+fn publish(tmp: &Path, out: &Path) -> Result<PathBuf, String> {
+    let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
+    let f = std::fs::File::open(tmp).map_err(save)?;
+    crate::durable::sync_file(&f, tmp).map_err(save)?;
+    std::fs::rename(tmp, out).map_err(save)?;
+    if let Some(dir) = out.parent() {
+        let _ = crate::durable::sync_dir(dir);
+    }
+    Ok(out.to_path_buf())
 }
 
 /// Build a clean, single-stream, webview-playable, all-intra proxy for `master` at
@@ -186,14 +194,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("ffmpeg won't start: {e} (is it installed?)"))?;
 
     if output.status.success() && tmp.is_file() {
-        let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
-        let f = std::fs::File::open(&tmp).map_err(save)?;
-        crate::durable::sync_file(&f, &tmp).map_err(save)?;
-        std::fs::rename(&tmp, out).map_err(save)?;
-        if let Some(dir) = out.parent() {
-            let _ = crate::durable::sync_dir(dir);
-        }
-        Ok(out.to_path_buf())
+        publish(&tmp, out)
     } else {
         let _ = std::fs::remove_file(&tmp);
         // Surface ffmpeg's own reason (last stderr line) so a failure is diagnosable.
