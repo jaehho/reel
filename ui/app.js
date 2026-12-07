@@ -1887,6 +1887,13 @@ function openArchive(t) {
 const shelfDlg = $("#shelf-dialog");
 let shelfGen = 0;
 $("#shelf-close").addEventListener("click", () => shelfDlg.close());
+shelfDlg.addEventListener("click", (e) => {
+  if (e.target === shelfDlg) shelfDlg.close();
+});
+shelfDlg.addEventListener("close", () => {
+  $("#shelf-grid").innerHTML = "";
+  thumbQueue = thumbQueue.filter(([img]) => img.isConnected);
+});
 
 async function openShelf(t) {
   const gen = ++shelfGen;
@@ -1958,7 +1965,9 @@ function renderTripsLoading() {
 }
 
 async function load() {
-  thumbQueue = []; // drop any pending thumbs from a previous scan
+  // Drop any pending thumbs from a previous scan. An archived trip's footage (#17)
+  // isn't part of a scan, and a rescan while it is open would leave it blank.
+  thumbQueue = thumbQueue.filter(([img]) => img.closest("#shelf-dialog"));
   if (!$("#trips").querySelector(".trip")) {
     renderTripsLoading();
     $("#summary").textContent = "Loading…";

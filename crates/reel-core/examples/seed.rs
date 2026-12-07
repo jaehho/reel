@@ -1,5 +1,5 @@
 //! Fixture footage for `scripts/dev seed`: a card with two capture sessions of
-//! stand-in clips (bytes, not video), the first imported into `bali` and shared
+//! stand-in clips, the first imported into `bali` and shared
 //! to the dev cloud. With `--unproven`, the hashes that import recorded are
 //! dropped, as for clips imported before imports hashed; with `--archived`, the
 //! trip is archived after it is shared. Reads its folders from
@@ -58,6 +58,11 @@ fn main() -> Result<(), String> {
         }
     }
 
+    // A second run would import into the trip the first one shared, or archived,
+    // and stop partway with nothing of its own to share.
+    if cfg.lib.join("bali").exists() {
+        return Err("bali is already seeded; scripts/dev reset starts over".into());
+    }
     eprintln!(
         "seed: writing {} clips of {mb} MiB to the card",
         CLIPS.len()

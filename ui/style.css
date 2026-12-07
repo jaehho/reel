@@ -2366,9 +2366,9 @@ body.org-dragging .org-lane {
   background: color-mix(in oklab, var(--bg) 92%, black);
 }
 
-/* ---- pull-from-cloud list ---- */
-/* An archived trip's footage (#17): a grid of the posters the cache kept, a day
-   heading across each day's first row. */
+/* ---- an archived trip's footage (#17) ---- */
+/* A grid of the posters the cache kept, a day heading across each day's first
+   row. */
 .dialog.shelf {
   width: min(820px, calc(100vw - 32px));
 }
@@ -2378,6 +2378,10 @@ body.org-dragging .org-lane {
   gap: 12px 10px;
   max-height: min(520px, calc(100vh - 230px));
   overflow-y: auto;
+}
+.shelf-grid:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
 }
 .shelf-day {
   grid-column: 1 / -1;
@@ -2415,6 +2419,7 @@ body.org-dragging .org-lane {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* ---- pull-from-cloud list ---- */
 .pull-list {
   display: flex;
   flex-direction: column;
