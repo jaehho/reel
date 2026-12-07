@@ -2371,7 +2371,7 @@ async function loadClip(i, seekTo = null, dir = 0) {
   // transport/edit chrome (see style.css).
   $("#player").classList.toggle("photo", !!c.photo);
   if (c.photo) {
-    showPhoto(c, i);
+    showPhoto(c, i, dir);
     return;
   }
   hidePhoto();
@@ -2426,7 +2426,8 @@ async function loadClip(i, seekTo = null, dir = 0) {
 // Show a photo on the stage instead of the video. Detaches the video so its
 // buffering/timers don't run behind the image, and lets the loopback server hand
 // over the bytes (the same path <video> uses; WebKit shows the image inline).
-function showPhoto(c, i) {
+function showPhoto(c, i, dir) {
+  stopDwell(); // the photo before this one's time must not run out on this one
   stopLoading();
   clearTimeout(P.loadT);
   clearTimeout(P.loadTimeout);
@@ -2436,15 +2437,77 @@ function showPhoto(c, i) {
   video.removeAttribute("src");
   video.load();
   hideStageOverlay();
+  photoEl.onload = () => {
+    if (P.open && curClip() === c) startDwell();
+  };
+  // Stepping and the slideshow pass a photo that won't load, as they pass a clip
+  // that won't play; picking it shows why.
   photoEl.onerror = () => {
-    if (P.open && P.i === i) showStageError(`“${c.name}” won't load.`);
+    if (!P.open || curClip() !== c) return;
+    const next = dir ? nextPlayable(i + dir, dir) : -1;
+    if (next >= 0) return loadClip(next, null, dir);
+    showStageError(`“${c.name}” won't load.`);
   };
   photoEl.src = clipUrl(c.play);
   photoEl.hidden = false;
 }
 function hidePhoto() {
+  stopDwell();
   photoEl.hidden = true;
   photoEl.removeAttribute("src");
+}
+
+// A photo stays on screen this long once it has loaded, then the review moves on
+// as it does when a clip ends, so a run of photos plays as a slideshow (#18).
+// Space or a click pauses and resumes it, and zooming in pauses it.
+const PHOTO_DWELL_MS = 5000;
+const dwell = { timer: null, left: 0, since: 0 };
+const dwellBar = $("#photo-dwell");
+const dwellFill = $("#photo-dwell-fill");
+dwellFill.style.setProperty("--dwell", `${PHOTO_DWELL_MS}ms`);
+function startDwell() {
+  stopDwell();
+  dwell.left = PHOTO_DWELL_MS;
+  dwellBar.hidden = false;
+  dwellFill.classList.remove("run");
+  void dwellFill.offsetWidth; // restart the fill from empty
+  dwellFill.classList.add("run");
+  resumeDwell();
+  if (Z.scale > 1.001) pauseDwell(); // zoomed in while it loaded
+}
+// A photo whose time runs out while a dialog or menu is over it, or while the
+// window is hidden, stays and reads Paused: moving on behind them would change
+// which clip the menu's Delete acts on, and mark photos nobody saw as reviewed.
+function resumeDwell() {
+  dwell.since = performance.now();
+  dwell.timer = setTimeout(() => {
+    if (document.hidden || openMenuEl || document.querySelector("dialog[open]")) {
+      pauseDwell();
+      return;
+    }
+    stopDwell();
+    playOn();
+  }, dwell.left);
+  dwellFill.style.animationPlayState = "running";
+  $("#photo-paused").hidden = true;
+}
+function pauseDwell() {
+  if (!dwell.timer) return;
+  clearTimeout(dwell.timer);
+  dwell.timer = null;
+  dwell.left -= performance.now() - dwell.since;
+  dwellFill.style.animationPlayState = "paused";
+  $("#photo-paused").hidden = false;
+}
+function toggleDwell() {
+  if (dwell.timer) pauseDwell();
+  else if (!dwellBar.hidden) resumeDwell();
+}
+function stopDwell() {
+  clearTimeout(dwell.timer);
+  dwell.timer = null;
+  dwellBar.hidden = true;
+  $("#photo-paused").hidden = true;
 }
 
 function playSrc(path, seekTo) {
@@ -3328,7 +3391,7 @@ function showStageError(text) {
   o.innerHTML = "";
   o.append(el("div", "stage-msg", text));
   const c = curClip();
-  if (c) {
+  if (c && !c.photo) {
     const b = el("button", "btn small", "Build a proxy");
     b.type = "button";
     b.onclick = () => prepareThenPlay(c, null);
@@ -3466,6 +3529,7 @@ $("#player-proxy").addEventListener("click", () => {
 $("#play").addEventListener("click", togglePlay);
 
 video.addEventListener("click", togglePlay);
+photoEl.addEventListener("click", toggleDwell);
 video.addEventListener("loadedmetadata", onMeta);
 video.addEventListener("timeupdate", () => {
   zoneTick();
@@ -3482,6 +3546,12 @@ video.addEventListener("ended", () => {
   // A forward shuttle that runs off the end of the *last* clip has no loadClip to
   // reset it, so the rate (and its readout) would stick around on a stopped picture.
   stopShuttle();
+  playOn();
+});
+
+// What follows a clip that ended or a photo whose time on screen ran out: the next
+// playable clip, or the review's end.
+function playOn() {
   const next = nextPlayable(P.i + 1, 1);
   if (next >= 0) return loadClip(next, null, 1);
   // No next playable clip — the trip's end, or a tail of stubs (nextPlayable
@@ -3495,7 +3565,7 @@ video.addEventListener("ended", () => {
   armPending(false);
   setPlayIcon(false);
   if (!P.preview) showReviewEnd();
-});
+}
 
 // "12 marks in 7 clips" — what the review came to (#55).
 function markSummary(marks) {
@@ -3575,6 +3645,7 @@ function applyZoom() {
   video.style.transform = t;
   photoEl.style.transform = t;
   stageEl.classList.toggle("zoomed", Z.scale > 1.001);
+  if (Z.scale > 1.001) pauseDwell();
 }
 function resetZoom() {
   Z.scale = 1;
@@ -3757,6 +3828,13 @@ document.addEventListener("keydown", (e) => {
   // `s` joins them: there's no frame to grab from a picture that already is one.
   // `m` too, since the Marks button is hidden on a photo (see style.css).
   if (curClip()?.photo && "iohuexsm".includes(e.key)) return;
+  if (curClip()?.photo && (e.key === " " || e.key === "k")) {
+    e.preventDefault();
+    if (e.repeat) return; // a held space would pause and resume on every repeat
+    if (e.key === " ") toggleDwell();
+    else pauseDwell();
+    return;
+  }
   switch (e.key) {
     case " ":
       e.preventDefault();
