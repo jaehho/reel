@@ -78,7 +78,10 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   WebKitGTK's media backend can't load a custom URI scheme (WebKit bug 146351).
   The same player also **previews an inserted card** read-only — click a card
   session's contact strip to skim its clips (straight off the card, proxies
-  cached by content id) before deciding to import.
+  cached by content id) before deciding to import. A photo stays on screen five
+  seconds, with a bar along its foot, then the player moves on as it does when a
+  clip ends, so a run of photos plays as a slideshow; `space` pauses and resumes
+  it, and zooming in pauses it.
 - [x] **2 — Cut**: marked ranges → `clips/`, lossless (one ffmpeg stream-copy per
   mark, `-ss/-to` before `-i`, primary v+a only), with live per-clip progress on
   the trip card. Re-runnable: `clips/` is brought in line with the marks as they

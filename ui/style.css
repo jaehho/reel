@@ -1385,6 +1385,34 @@ body.reviewing {
 .stage .stage-photo {
   object-fit: contain; /* a wide panorama fits the stage without cropping */
 }
+/* A photo's time on screen before the review moves on (#18): a thin bar along the
+   stage's foot, filled by an animation whose length (--dwell) and pause app.js
+   sets. Reduced motion keeps it, since the bar is the only sign of that time. */
+.photo-dwell {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: color-mix(in oklab, var(--text) 14%, transparent);
+  pointer-events: none;
+}
+.photo-dwell-fill {
+  height: 100%;
+  width: 0;
+  background: color-mix(in oklab, var(--text) 70%, transparent);
+}
+.photo-dwell-fill.run {
+  animation-name: photo-dwell;
+  animation-duration: var(--dwell);
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+@keyframes photo-dwell {
+  to {
+    width: 100%;
+  }
+}
 /* Only one is on stage at a time — hide the idle, src-less <video> behind a photo. */
 #player.photo .stage video {
   display: none;
@@ -2757,6 +2785,9 @@ body.org-dragging .org-lane {
   .film-thumb,
   .org-thumb {
     opacity: 1;
+  }
+  .photo-dwell-fill.run {
+    animation-duration: var(--dwell) !important;
   }
   .trip:hover {
     transform: none;
