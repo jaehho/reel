@@ -7470,3 +7470,56 @@ fn a_trips_cache_ops_wait_on_its_own_listing_and_no_other() {
     });
     assert!(!finishes_while_listed(&lombok, held_up, delete));
 }
+
+/// Duplicates prunes your copy that is also in the cloud; when the cloud delete
+/// fails, the cached listing keeps the clip, so the trip's status still offers to
+/// clean it up instead of losing sight of it until the next refresh (#75).
+#[test]
+fn a_pruned_copy_whose_cloud_delete_failed_stays_in_the_cached_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping dedup cache test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    fs::create_dir_all(&state).unwrap();
+    let mut c = cfg(&lib, &state, None);
+    c.remote = cloud.display().to_string();
+    let (sz, rel) = (3_000_000usize, "jaeho/dji/DJI_0050.MP4");
+    make_trip(&lib, "party");
+    make_trip(&lib, "bali");
+    touch(&lib.join("party").join(rel), 0xBB, sz, FIRST);
+    touch(&lib.join("bali").join(rel), 0xBB, sz, FIRST);
+    let in_cloud = cloud.join("bali").join(rel);
+    touch(&in_cloud, 0xBB, sz, FIRST);
+    let mut listed = reel_core::store::FileSet::default();
+    listed.insert(rel, sz as u64);
+    reel_core::store::save_cloud_cache(&c.cloud_cache_path("bali"), FIRST, &listed).unwrap();
+    reel_core::store::FileSet::update(&c.base_path("bali"), |b| b.insert(rel, sz as u64)).unwrap();
+    // The cloud refuses the delete.
+    let locked = in_cloud.parent().unwrap();
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let res = reel_core::dedup::resolve(
+        &c,
+        vec![reel_core::model::DupResolution {
+            keep: dl("party", rel, true, false, sz as u64),
+            remove: vec![dl("bali", rel, true, true, sz as u64)],
+        }],
+        |_| {},
+    )
+    .unwrap();
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(res.removed_local, 1);
+    assert!(
+        !res.cloud_ok && in_cloud.is_file(),
+        "the cloud kept its copy"
+    );
+    let s = reel_core::sync_status(&c, "bali", false).unwrap();
+    let offered: Vec<&str> = s.deleted_local.iter().map(|i| i.rel.as_str()).collect();
+    assert_eq!(offered, [rel], "the next Sync offers to delete it");
+}

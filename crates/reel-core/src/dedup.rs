@@ -303,6 +303,7 @@ pub fn resolve(
         ..Default::default()
     };
     let mut base_removes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cloud_removes: HashMap<String, Vec<String>> = HashMap::new();
     let total: u64 = resolutions.iter().map(|r| r.remove.len() as u64).sum();
     let mut done = 0u64;
 
@@ -400,6 +401,10 @@ pub fn resolve(
                     {
                         res.removed_cloud += 1;
                         removed_any = true;
+                        cloud_removes
+                            .entry(rm.trip.clone())
+                            .or_default()
+                            .push(rm.rel.clone());
                     } else {
                         res.cloud_ok = false;
                     }
@@ -425,14 +430,17 @@ pub fn resolve(
     }
 
     // The pruned copies are no longer intended in the cloud: drop them from each
-    // trip's baseline and its cached listing (a no-op for rels not present).
+    // trip's baseline. The cached listing drops only those the cloud deleted; one
+    // whose delete failed is still there, a leftover the next Sync offers to clean
+    // (#75).
     for (trip, rels) in &base_removes {
         let _ = FileSet::update(&cfg.base_path(trip), |base| {
             for rel in rels {
                 base.remove(rel);
             }
         });
-
+    }
+    for (trip, rels) in &cloud_removes {
         forget_in_cloud_cache(&cfg.cloud_cache_path(trip), rels);
     }
     let _ = Ledger::update(&cfg.ledger_path(), |l| {

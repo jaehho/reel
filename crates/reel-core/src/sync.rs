@@ -25,8 +25,8 @@ use crate::model::{
 use crate::organize::row_rel;
 use crate::rclone;
 use crate::store::{
-    listing_guard, load_cloud_cache, now_epoch, save_cloud_cache, CloudCache, FileSet, Pending,
-    PendingOp,
+    forget_in_cloud_cache, listing_guard, load_cloud_cache, now_epoch, save_cloud_cache,
+    CloudCache, FileSet, Pending, PendingOp,
 };
 use crate::trips::{reads_archived, trip_dirs, trip_meta};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -711,6 +711,7 @@ pub fn reconcile(
     if actions.push_deletions && !status.deleted_local.is_empty() {
         let remote = cfg.remote.trim_end_matches('/');
         let total = status.deleted_local.len() as u64;
+        let mut gone = Vec::new();
         for (i, it) in status.deleted_local.iter().enumerate() {
             on(SyncProgress {
                 phase: SyncPhase::Delete,
@@ -722,8 +723,11 @@ pub fn reconcile(
             });
             if rclone::delete_file(&format!("{remote}/{trip}/{}", it.rel)).unwrap_or(false) {
                 deleted += 1; // B already lacks it (dropped at delete time)
+                gone.push(it.rel.clone());
             }
         }
+        // A stopped run skips the refresh below, which would otherwise drop them.
+        forget_in_cloud_cache(&cfg.cloud_cache_path(trip), &gone);
     }
 
     let still_pending = Pending::load(&cfg.pending_path()).count_for(trip);
