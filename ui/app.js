@@ -546,8 +546,8 @@ function renderCard(card) {
   const safety = el("div", "card-safety");
   safety.append(el("span", "dot"));
   if (newCount === 0 && sharedCount === card.sessions.length && card.sessions.length) {
-    safety.classList.add("all-safe");
     const unproven = card.sessions.reduce((a, s) => a + s.unproven, 0);
+    if (!unproven) safety.classList.add("all-safe");
     safety.append(
       el(
         "span",
@@ -1499,37 +1499,50 @@ function setCBar(frac) {
   cBar.style.transform = `scaleX(${Math.max(0, Math.min(1, frac))})`;
 }
 
-// When the reclaim's hashing started and how much it had hashed then, for its
-// rate and time left; reset whenever another stage reports.
-let hashFrom = null;
+// Each runDestructive call owns the dialog until the next one opens it. A plan
+// left running by a dismissed dialog keeps streaming progress and then returns;
+// neither may write into the dialog a later call opened.
+let dialogRun = 0;
 
-// Progress shape is shared: {done,total} always; reclaim also sends {phase,label},
-// and in its match phase {bytesDone,bytesTotal}: each clip takes seconds to hash,
-// so that bar counts bytes, with the rate and the time left.
-function onCheckProgress(p) {
-  if (p.phase === "match" && p.bytesTotal) {
+// A progress handler for one plan or commit. Progress shape is shared: {done,total}
+// always; reclaim also sends {phase,label}, and in its match phase
+// {bytesDone,bytesTotal}: each clip takes seconds to hash, so that bar counts
+// bytes. Both reclaim stages show the rate and the time left, measured from the
+// stage's first report.
+function checkProgress(mine) {
+  let from = null;
+  return (p) => {
+    if (!mine()) return;
     const now = performance.now();
-    hashFrom ??= { t: now, b: p.bytesDone };
-    const secs = (now - hashFrom.t) / 1000;
-    const rate = secs > 1 ? (p.bytesDone - hashFrom.b) / secs : 0;
-    const bits = [`${p.done} of ${plural(p.total, "clip")}`, `${fmtBytes(p.bytesDone)} of ${fmtBytes(p.bytesTotal)}`];
-    if (rate) bits.push(fmtRate(rate), `${fmtEta((p.bytesTotal - p.bytesDone) / rate)} left`);
-    cStage.textContent = `Comparing ${p.label} with your library…`;
-    cCount.textContent = bits.join("  ·  ");
-    setCBar(p.bytesDone / p.bytesTotal);
-    return;
-  }
-  hashFrom = null;
-  cCount.textContent = p.total ? `${p.done} of ${p.total}` : "";
-  cStage.textContent =
-    p.phase === "identify"
-      ? "Reading the card…"
-      : p.phase === "match"
-      ? "Comparing card files with your library…"
-      : p.label
-      ? `Verifying ${p.label} in the cloud…`
-      : "Verifying in the cloud…";
-  setCBar(p.total ? p.done / p.total : 0);
+    if (!from || from.phase !== p.phase) from = { phase: p.phase, t: now, done: p.done, b: p.bytesDone };
+    const secs = (now - from.t) / 1000;
+    if (p.phase === "match" && p.bytesTotal) {
+      const rate = secs > 1 ? (p.bytesDone - from.b) / secs : 0;
+      const bits = [`${p.done} of ${plural(p.total, "clip")}`, `${fmtBytes(p.bytesDone)} of ${fmtBytes(p.bytesTotal)}`];
+      if (rate) bits.push(fmtRate(rate), `${fmtEta((p.bytesTotal - p.bytesDone) / rate)} left`);
+      cStage.textContent = `Comparing ${p.label} with your library…`;
+      cCount.textContent = bits.join("  ·  ");
+      setCBar(p.bytesDone / p.bytesTotal);
+      return;
+    }
+    if (p.phase === "identify") {
+      const rate = secs > 1 ? (p.done - from.done) / secs : 0;
+      const bits = [`${p.done} of ${plural(p.total, "file")}`];
+      if (rate) bits.push(`${rate.toFixed(rate < 10 ? 1 : 0)} files/s`, `${fmtEta((p.total - p.done) / rate)} left`);
+      cStage.textContent = "Reading the card…";
+      cCount.textContent = bits.join("  ·  ");
+      setCBar(p.total ? p.done / p.total : 0);
+      return;
+    }
+    cCount.textContent = p.total ? `${p.done} of ${p.total}` : "";
+    cStage.textContent =
+      p.phase === "match"
+        ? "Comparing card files with your library…"
+        : p.label
+        ? `Verifying ${p.label} in the cloud…`
+        : "Verifying in the cloud…";
+    setCBar(p.total ? p.done / p.total : 0);
+  };
 }
 
 function mkChannel(handler) {
@@ -1605,6 +1618,8 @@ async function runDestructive({
   cGo.textContent = confirmLabel;
   cAlt.textContent = alt ? alt.label : "";
   cdlg.showModal();
+  const run = ++dialogRun;
+  const mine = () => cdlg.open && run === dialogRun;
 
   // The active plan can switch from the primary flow to the `alt` (offline)
   // flow if the user picks the secondary button (e.g. the cloud is unreachable).
@@ -1629,9 +1644,9 @@ async function runDestructive({
     // 1) plan — the live cloud check (skipped by the offline plan)
     let planned;
     try {
-      planned = await curPlan(mkChannel(onCheckProgress));
+      planned = await curPlan(mkChannel(checkProgress(mine)));
     } catch (e) {
-      if (!cdlg.open) return; // dismissed mid-check
+      if (!mine()) return; // dismissed mid-check
       showConfirmError(e); // leaves cGo disabled
       // Offer the offline fallback as the way forward, else just wait to dismiss.
       const choice = await awaitChoice(offerAlt);
@@ -1642,7 +1657,7 @@ async function runDestructive({
       }
       return;
     }
-    if (!cdlg.open) return;
+    if (!mine()) return;
 
     // 2) show the plan; wait for confirm / offline-fallback / dismiss
     cCheck.hidden = true;
@@ -1695,7 +1710,7 @@ async function runDestructive({
     cCount.textContent = "";
     setCBar(0);
     try {
-      const res = await commit(mkChannel(onCheckProgress));
+      const res = await commit(mkChannel(checkProgress(mine)));
       confirmBusy = false;
       cdlg.close();
       toast(done(res));
