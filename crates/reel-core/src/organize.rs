@@ -30,7 +30,8 @@ use crate::model::{Mark, MoveResult};
 use crate::rclone;
 use crate::review::{read_marks, update_marks, write_marks};
 use crate::store::{
-    forget_in_cloud_cache, note_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp, PARTIAL_TAG,
+    forget_in_cloud_cache, load_cloud_cache, note_in_cloud_cache, now_epoch, CloudCache, FileSet,
+    Pending, PendingOp, PARTIAL_TAG,
 };
 use crate::sync::rel_of;
 use crate::trips::{set_trip_meta, trip_meta};
@@ -667,15 +668,28 @@ fn sync_cloud_moves(cfg: &Config, plans: &[&Plan], dest: &str, any_cloud: bool) 
 fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str) {
     // Work out the edits first (stat included), then apply each file under the
     // state lock so a concurrent push/pull's rows survive.
+    // The size each row carries is the cloud copy's, as the source trip's cached
+    // listing or baseline has it: the local file's can differ (#68), and the
+    // listing and baseline describe the cloud.
     let mut adds: Vec<(String, u64)> = Vec::new();
     let mut removes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut sources: HashMap<String, (CloudCache, FileSet)> = HashMap::new();
     for p in plans.iter().filter(|p| p.needs_cloud) {
         removes
             .entry(p.src_trip.clone())
             .or_default()
             .push(p.rel.clone());
-        let size = std::fs::metadata(&p.master_dst)
-            .map(|m| m.len())
+        let (cache, base) = sources.entry(p.src_trip.clone()).or_insert_with(|| {
+            (
+                load_cloud_cache(&cfg.cloud_cache_path(&p.src_trip)),
+                FileSet::load(&cfg.base_path(&p.src_trip)),
+            )
+        });
+        let size = cache
+            .checked
+            .and(cache.files.get(&p.rel))
+            .or_else(|| base.get(&p.rel))
+            .or_else(|| std::fs::metadata(&p.master_dst).ok().map(|m| m.len()))
             .unwrap_or(0);
         adds.push((p.new_rel.clone(), size));
     }

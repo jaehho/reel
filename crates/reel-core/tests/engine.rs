@@ -7319,6 +7319,43 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     assert!(pl.watched.is_empty());
 }
 
+/// Move carries a shared clip's size in the cloud into the trip it joins. It took
+/// the local file's size instead, so a local change made after the Share read as
+/// in sync from the cached listing, and only a refresh found it (#68).
+#[test]
+fn a_moved_clip_keeps_the_size_its_cloud_copy_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping moved size test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    fs::create_dir_all(cloud.join("java")).unwrap();
+    reel_core::sync_status(&c, "java", true).expect("java's empty cloud listed");
+    let copy = recorded_copy(&c, &card);
+    File::options()
+        .write(true)
+        .open(&copy)
+        .and_then(|f| f.set_len(1_500_000))
+        .unwrap();
+
+    let r = reel_core::move_clips(&c, &[copy.display().to_string()], "java").unwrap();
+    assert_eq!(r.moved, 1);
+    for refresh in [false, true] {
+        let s = reel_core::sync_status(&c, "java", refresh).unwrap();
+        let counts = (s.to_push.len(), s.to_pull.len(), s.conflicts.len());
+        assert_eq!(
+            counts,
+            (0, 0, 1),
+            "the changed copy is a conflict (refresh {refresh})"
+        );
+    }
+}
+
 /// A cloud listing saved after a slow fetch keeps what an op noted in or dropped
 /// from the cached listing while the fetch ran. Saved whole, a listing begun
 /// before a Share finished counted the shared clips as gone again (#69).
