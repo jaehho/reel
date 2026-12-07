@@ -9,7 +9,9 @@
 
 use crate::config::Config;
 use crate::ledger::Ledger;
-use crate::media::{captured_at, is_photo, masters_in, native_proxy_of, quick_fileid, rel_stem};
+use crate::media::{
+    captured_at, is_photo, masters_in, native_proxy_of, proxy_ext, quick_fileid, rel_stem,
+};
 use crate::model::{Mark, Playlist, ReviewClip};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -133,9 +135,9 @@ pub fn review_playlist(cfg: &Config, trip: &str) -> Result<Playlist, String> {
             // proxy (its extra streams break the webview) or, ideally, a huge
             // master. `has_proxy` tells the UI a cheap source to build from is on
             // hand, so the build is a 720p re-encode rather than a 4K HEVC one.
-            let cached = dir
-                .join(".proxies")
-                .join(format!("{}.mp4", rel_stem(m, &dir)));
+            let cached =
+                dir.join(".proxies")
+                    .join(format!("{}.{}", rel_stem(m, &dir), proxy_ext(m)));
             let proxied = cached.is_file();
             let play = if proxied { &cached } else { m };
             let bytes = std::fs::metadata(m).map(|x| x.len()).unwrap_or(0);
@@ -227,7 +229,7 @@ pub fn card_playlist(cfg: &Config, window: Option<(i64, i64)>) -> Result<Playlis
         .iter()
         .map(|(at, m)| {
             let fileid = quick_fileid(m);
-            let cached = cfg.card_proxy_path(&fileid);
+            let cached = cfg.card_proxy_path(&fileid).with_extension(proxy_ext(m));
             let proxied = cached.is_file();
             let play = if proxied { &cached } else { m };
             let bytes = std::fs::metadata(m).map(|x| x.len()).unwrap_or(0);

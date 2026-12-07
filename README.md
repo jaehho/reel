@@ -81,7 +81,9 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   cached by content id) before deciding to import. A photo stays on screen five
   seconds, with a bar along its foot, then the player moves on as it does when a
   clip ends, so a run of photos plays as a slideshow; `space` or a click pauses
-  and resumes it, and zooming in pauses it.
+  and resumes it, and zooming in pauses it. A HEIC, HEIF or DNG photo, which
+  WebKitGTK can't decode, is shown through a JPEG ffmpeg makes the first time it
+  comes up, kept with the trip's video proxies.
 - [x] **2 — Cut**: marked ranges → `clips/`, lossless (one ffmpeg stream-copy per
   mark, `-ss/-to` before `-i`, primary v+a only), with live per-clip progress on
   the trip card. Re-runnable: `clips/` is brought in line with the marks as they

@@ -7318,3 +7318,68 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     assert_eq!(pl.last, None);
     assert!(pl.watched.is_empty());
 }
+
+/// WebKitGTK decodes no HEIF or raw photo, so Review showed a HEIC as "won't
+/// load" (#73). Its proxy is a JPEG ffmpeg makes, whole even when the HEIC is a
+/// phone's grid of tiles; a photo the webview shows needs none.
+#[test]
+fn a_heic_photo_gets_a_jpeg_proxy_and_a_jpeg_needs_none() {
+    let heif_enc = std::process::Command::new("heif-enc")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !have_ffmpeg() || !heif_enc {
+        eprintln!("ffmpeg or heif-enc not found; skipping photo proxy test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let dir = lib.join("trip/jaeho/phone");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(lib.join("trip/.reel"), "").unwrap();
+    let png = d.path().join("src.png");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=1024x768:rate=1:duration=1")
+        .args(["-frames:v", "1"])
+        .arg(&png)
+        .status()
+        .is_ok_and(|s| s.success());
+    let heic = dir.join("IMG_0001.HEIC");
+    let tiled = std::process::Command::new("heif-enc")
+        .args(["--cut-tiles", "512", "-o"])
+        .arg(&heic)
+        .arg(&png)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(made && tiled, "a tiled HEIC to show");
+    let jpeg = dir.join("IMG_0002.JPG");
+    fs::copy(&png, &jpeg).unwrap();
+
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let proxy = reel_core::ensure_proxy(&c, "trip", &heic).expect("a photo proxy");
+    assert_eq!(proxy.extension().unwrap(), "jpg");
+    let size = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,width,height",
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(&proxy)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&size.stdout).trim(),
+        "mjpeg,1024,768"
+    );
+    let listed = reel_core::review_playlist(&c, "trip").unwrap().clips;
+    let shown = listed.iter().find(|k| k.name == "IMG_0001.HEIC").unwrap();
+    assert_eq!(
+        shown.play,
+        proxy.display().to_string(),
+        "Review shows the proxy"
+    );
+    assert_eq!(reel_core::ensure_proxy(&c, "trip", &jpeg).unwrap(), jpeg);
+}
