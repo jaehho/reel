@@ -49,13 +49,13 @@ pub use dedup::{resolve as resolve_dupes, scan as scan_dupes};
 pub use edit::open_in_editor;
 pub use import::import_window;
 pub use model::{
-    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, ClipHealth, ClipRef, Contributor,
-    CutProgress, CutResult, DeletePreview, DeleteResult, DupCopy, DupGroup, DupLoc, DupProgress,
-    DupReport, DupResolution, DupResolveResult, ImportProgress, ImportResult, Mark, MoveResult,
-    Playlist, PullProgress, PullResult, PushPhase, PushProgress, PushResult, ReclaimPlan,
-    ReclaimResult, RecopyResult, RestoreResult, ReviewClip, Session, Share, Sharee, StillResult,
-    SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress, SyncResult,
-    TimelineResult, Trip, TripShare, TripState, TripSync, WipePhase, WipeProgress,
+    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, ClipHealth, ClipRef, CloudClip,
+    Contributor, CutProgress, CutResult, DeletePreview, DeleteResult, DupCopy, DupGroup, DupLoc,
+    DupProgress, DupReport, DupResolution, DupResolveResult, ImportProgress, ImportResult, Mark,
+    MoveResult, Playlist, PullProgress, PullResult, PushPhase, PushProgress, PushResult,
+    ReclaimPlan, ReclaimResult, RecopyResult, RestoreResult, ReviewClip, Session, Share, Sharee,
+    StillResult, SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress,
+    SyncResult, TimelineResult, Trip, TripShare, TripState, TripSync, WipePhase, WipeProgress,
 };
 pub use organize::{merge_trips, move_clips, rename_trip};
 pub use proxy::{ensure_card_proxy, ensure_proxy};
@@ -69,7 +69,7 @@ pub use share::{
     add_share, known_sharees, list_shares, remove_share, search_sharees, sharing_available,
 };
 pub use still::grab_still;
-pub use sync::{plan_all, reconcile, reconcile_all, sync_status, trips_in_cloud};
+pub use sync::{cloud_clips, plan_all, reconcile, reconcile_all, sync_status, trips_in_cloud};
 pub use timeline::build_timeline;
 pub use trips::list_trips;
 pub use wipe::{commit_reclaim, plan_reclaim, recopy_from_card};

@@ -2291,6 +2291,57 @@ fn share_of_a_clip_the_cloud_already_holds_from_another_computer_succeeds() {
     assert_eq!((r.files, r.uploaded), (1, 0), "nothing went up again");
 }
 
+/// An archived trip still lists its clips in the cloud, in capture order, with the
+/// content ids that key their cached posters, so the dashboard can show its
+/// footage with nothing coming back down (#17).
+#[test]
+fn an_archived_trip_lists_its_cloud_clips_in_capture_order_with_their_poster_keys() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping archived listing test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card.with_file_name("GX010002.MP4"), 0xA2, 2_000_000, FIRST);
+    touch(&card, 0xA1, 2_000_000, FIRST + 60);
+    reel_core::import_window(&c, "bali", FIRST, FIRST + 60, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+
+    let ledger = Ledger::load(&c.ledger_path());
+    let id = |name: &str| {
+        ledger
+            .rows
+            .iter()
+            .find(|r| r.base == name)
+            .map(|r| r.id.clone())
+    };
+    let want = vec![
+        ("GX010002.MP4".to_string(), id("GX010002.MP4"), Some(FIRST)),
+        (
+            "GX010001.MP4".to_string(),
+            id("GX010001.MP4"),
+            Some(FIRST + 60),
+        ),
+    ];
+    let listed = || {
+        reel_core::cloud_clips(&c, "bali")
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.item.name, k.fileid, k.captured))
+            .collect::<Vec<_>>()
+    };
+    assert!(want.iter().all(|(_, id, _)| id.is_some()));
+    assert_eq!(
+        listed(),
+        want,
+        "from the baseline, before any cloud listing"
+    );
+    reel_core::sync_status(&c, "bali", true).expect("cloud listing ok");
+    assert_eq!(listed(), want, "from the cached cloud listing");
+}
+
 /// rclone's output for `rclone <args>`, which must succeed.
 fn rclone_out(args: &[&str]) -> Vec<u8> {
     let out = std::process::Command::new("rclone")

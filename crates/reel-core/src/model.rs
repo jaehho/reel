@@ -150,6 +150,19 @@ pub struct SyncItem {
     pub mine: bool,
 }
 
+/// A clip in the cloud and not here, with what the ledger remembers of it
+/// (`sync::cloud_clips`).
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudClip {
+    #[serde(flatten)]
+    pub item: SyncItem,
+    /// Content id, which keys the clip's cached poster.
+    pub fileid: Option<String>,
+    /// Capture time, unix seconds.
+    pub captured: Option<i64>,
+}
+
 /// The full sync picture for one trip: every drift bucket with its clips, so the
 /// Sync panel can list and act on each. `offline` means a fresh cloud fetch was
 /// asked for but the remote was unreachable (buckets then reflect the cache).
