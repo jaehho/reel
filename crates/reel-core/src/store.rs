@@ -8,12 +8,12 @@
 //! push/pull/reclaim paths already use. No content hashing here; that stays in
 //! the import/delete paths where a stable id actually matters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Process-wide guard for the shared state files (ledger, tombstones, the owed-op
@@ -417,24 +417,45 @@ pub fn save_cloud_cache(path: &Path, checked: i64, files: &FileSet) -> io::Resul
     write_atomic(path, &s)
 }
 
+/// The cached listings someone holds, as [`listing_guard`] hands them out.
+static LISTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static UNLISTED: Condvar = Condvar::new();
+
 /// Held by a live cloud listing from before its fetch until it is saved, and by
 /// every op that edits, moves or deletes a cached listing. An op's edit then lands
 /// after a listing begun before the op's upload or delete instead of under it: a
 /// listing saved whole over a Share's note put the shared clips back to "gone"
-/// (#69). One lock for every trip, since listings run one at a time anyway (the
-/// all-trips check walks them in turn). It spans a network fetch, so never take
-/// `state_guard` first and then this.
-static LISTING_LOCK: Mutex<()> = Mutex::new(());
+/// (#69). A guard holds only its own trips' caches, since a listing spans a
+/// network fetch that an offline cloud can stretch to minutes. For the same
+/// reason never take `state_guard` first and then this.
+pub struct ListingGuard(Vec<PathBuf>);
 
-/// Take the listing lock, ignoring poisoning as [`state_guard`] does.
-pub fn listing_guard() -> MutexGuard<'static, ()> {
-    LISTING_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Wait until none of `caches` is held, then hold them all at once, so a rename
+/// holding two can't deadlock with another guard.
+pub fn listing_guard(caches: &[&Path]) -> ListingGuard {
+    let mut held = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    while caches.iter().any(|c| held.contains(*c)) {
+        held = UNLISTED.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+    let caches: Vec<PathBuf> = caches.iter().map(|c| c.to_path_buf()).collect();
+    held.extend(caches.iter().cloned());
+    ListingGuard(caches)
 }
 
-/// Edit a cached cloud listing under the listing lock, keeping when it was
+impl Drop for ListingGuard {
+    fn drop(&mut self) {
+        let mut held = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+        for c in &self.0 {
+            held.remove(c);
+        }
+        UNLISTED.notify_all();
+    }
+}
+
+/// Edit a cached cloud listing under its listing guard, keeping when it was
 /// listed. A trip never listed has no cache to edit.
 fn update_cloud_cache(path: &Path, f: impl FnOnce(&mut FileSet)) {
-    let _g = listing_guard();
+    let _g = listing_guard(&[path]);
     let cache = load_cloud_cache(path);
     if let Some(checked) = cache.checked {
         let mut files = cache.files;

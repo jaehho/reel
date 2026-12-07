@@ -7391,7 +7391,7 @@ fn a_share_noted_during_a_cloud_listing_lands_after_it() {
         if listed_before {
             save_cloud_cache(&p, 1, &listed).unwrap();
         }
-        let fetching = listing_guard();
+        let fetching = listing_guard(&[&p]);
         let share = {
             let p = p.clone();
             std::thread::spawn(move || note_in_cloud_cache(&p, &[("jaeho/dji/C.MP4".into(), 30)]))
@@ -7408,4 +7408,65 @@ fn a_share_noted_during_a_cloud_listing_lands_after_it() {
         );
         assert_eq!(saved.files.get("jaeho/dji/A.MP4"), Some(10));
     }
+}
+
+/// Whether `op` finishes within `limit` while `cache` is held as a listing holds it.
+fn finishes_while_listed(
+    cache: &Path,
+    limit: Duration,
+    op: impl FnOnce() + Send + 'static,
+) -> bool {
+    let listing = reel_core::store::listing_guard(&[cache]);
+    let (done, finished) = std::sync::mpsc::channel();
+    let op = std::thread::spawn(move || {
+        op();
+        let _ = done.send(());
+    });
+    let in_time = finished.recv_timeout(limit).is_ok();
+    drop(listing);
+    op.join().unwrap();
+    in_time
+}
+
+/// A trip's listing, rename and delete each wait while its cached listing is
+/// held, so none lands under a listing in flight (#69); another trip's listing,
+/// which an offline cloud can stretch to minutes, holds none of them up.
+#[test]
+fn a_trips_cache_ops_wait_on_its_own_listing_and_no_other() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping listing lock test");
+        return;
+    }
+    // Held up, an op can't finish however long it waits; free, it finishes in
+    // well under this even on a loaded machine.
+    let (held_up, free) = (Duration::from_millis(300), Duration::from_secs(20));
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, _) = another_computer(d.path(), &cloud);
+    for trip in ["bali", "java"] {
+        make_trip(&c.lib, trip);
+        fs::create_dir_all(cloud.join(trip)).unwrap();
+    }
+    let (bali, java, lombok) = (
+        c.cloud_cache_path("bali"),
+        c.cloud_cache_path("java"),
+        c.cloud_cache_path("lombok"),
+    );
+    let op = |f: fn(&Config)| {
+        let c = c.clone();
+        move || f(&c)
+    };
+    let list_bali = op(|c| {
+        reel_core::sync_status(c, "bali", true).expect("bali listed");
+    });
+    assert!(!finishes_while_listed(&bali, held_up, list_bali.clone()));
+    assert!(finishes_while_listed(&java, free, list_bali));
+    let rename = op(|c| {
+        reel_core::rename_trip(c, "java", "lombok").expect("renamed");
+    });
+    assert!(!finishes_while_listed(&lombok, held_up, rename));
+    let delete = op(|c| {
+        reel_core::delete_trip(c, "lombok").expect("deleted");
+    });
+    assert!(!finishes_while_listed(&lombok, held_up, delete));
 }
