@@ -6,7 +6,11 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const [url, profile, out, ...steps] = process.argv.slice(2);
-// Broadway draws the 1180x780 window at (100, 100); this fits it with a margin.
+if (!out?.endsWith(".png")) {
+  console.error("usage: scripts/dev snap FILE.png [X,Y|WAIT_MS ...]");
+  process.exit(2);
+}
+// Broadway draws the window at (100, 100); this fits it with a margin.
 const VIEWPORT = { width: 1400, height: 1000 };
 // Broadway streams the window after the page connects; give it this long.
 const SETTLE_MS = 3000;
@@ -20,14 +24,33 @@ const MOVE_TO_PRESS_MS = 100;
 // is done.
 const FOCUS_CLICK = "108,960";
 const FOCUS_RESCAN_MS = 1500;
+// A page that stopped answering would otherwise hang the snap for good.
+const CALL_TIMEOUT_MS = 15000;
 
 rmSync(profile, { recursive: true, force: true });
 mkdirSync(profile, { recursive: true });
 const chrome = spawn(
   "google-chrome-stable",
-  ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "about:blank"],
+  [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--password-store=basic",
+    "about:blank",
+  ],
   { stdio: "ignore" },
 );
+chrome.on("error", (e) => {
+  console.error(`couldn't start Chrome: ${e.message}`);
+  process.exit(1);
+});
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    chrome.kill();
+    process.exit(1);
+  });
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 try {
@@ -50,9 +73,14 @@ try {
     waiting.delete(m.id);
   });
   const call = (method, params = {}) =>
-    new Promise((r) => {
-      waiting.set(++id, r);
-      ws.send(JSON.stringify({ id, method, params }));
+    new Promise((resolve, reject) => {
+      const n = ++id;
+      const timer = setTimeout(() => reject(new Error(`${method} got no answer`)), CALL_TIMEOUT_MS);
+      waiting.set(n, (m) => {
+        clearTimeout(timer);
+        resolve(m);
+      });
+      ws.send(JSON.stringify({ id: n, method, params }));
     });
 
   await call("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, deviceScaleFactor: 1, mobile: false });
