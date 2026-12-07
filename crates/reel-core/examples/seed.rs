@@ -2,8 +2,9 @@
 //! stand-in clips (bytes, not video), the first imported into `bali` and shared
 //! to the dev cloud. With `--unproven`, the hashes that import recorded are
 //! dropped, as for clips imported before imports hashed. Reads its folders from
-//! the environment the way the app does, and runs only under `scripts/dev`, which
-//! sets `REEL_DEV`, so it never writes into a real library or card.
+//! the environment the way the app does, and refuses to run unless every one of
+//! them is inside `REEL_DEV`, which `scripts/dev` sets, so it never writes into a
+//! real library, ledger, card or cloud.
 //!
 //! `REEL_SEED_MB` sets each clip's size (default 32); larger clips keep the
 //! reclaim's Matching stage on screen long enough to see.
@@ -11,6 +12,7 @@
 use reel_core::config::Config;
 use reel_core::ledger::Ledger;
 use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Capture times: three clips a minute apart, then two the next day, which the
@@ -25,9 +27,9 @@ const CLIPS: [(&str, u64, u8); 5] = [
 ];
 
 fn main() -> Result<(), String> {
-    if std::env::var_os("REEL_DEV").is_none() {
-        return Err("run this through scripts/dev seed".into());
-    }
+    let dev = std::env::var_os("REEL_DEV")
+        .map(PathBuf::from)
+        .ok_or("run this through scripts/dev seed")?;
     let unproven = std::env::args().any(|a| a == "--unproven");
     let mb: usize = std::env::var("REEL_SEED_MB")
         .ok()
@@ -35,6 +37,25 @@ fn main() -> Result<(), String> {
         .unwrap_or(32);
     let cfg = Config::from_env();
     let card = cfg.dji_sd.clone().ok_or("DJI_SD is not set")?;
+    let places = [
+        ("REEL_LIB", cfg.lib.as_path()),
+        ("XDG_STATE_HOME", cfg.state_dir.as_path()),
+        ("XDG_CACHE_HOME", cfg.cache_dir.as_path()),
+        ("DJI_SD", card.as_path()),
+        ("REEL_REMOTE", Path::new(&cfg.remote)),
+    ];
+    for (var, place) in places {
+        if !place.starts_with(&dev) {
+            return Err(format!(
+                "{var} is outside REEL_DEV; run this through scripts/dev seed"
+            ));
+        }
+    }
+
+    eprintln!(
+        "seed: writing {} clips of {mb} MiB to the card",
+        CLIPS.len()
+    );
     fs::create_dir_all(&card).map_err(|e| e.to_string())?;
     for (name, at, fill) in CLIPS {
         let path = card.join(name);
@@ -47,7 +68,9 @@ fn main() -> Result<(), String> {
     }
 
     let (start, end) = (FIRST as i64, FIRST as i64 + 120);
+    eprintln!("seed: importing the first session into bali");
     let r = reel_core::import_window(&cfg, "bali", start, end, |_| {})?;
+    eprintln!("seed: sharing bali to the dev cloud");
     reel_core::push_trip(&cfg, "bali", |_| {})?;
     if unproven {
         Ledger::update(&cfg.ledger_path(), |l| {
