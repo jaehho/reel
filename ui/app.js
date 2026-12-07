@@ -2453,7 +2453,7 @@ function hidePhoto() {
 
 // A photo stays on screen this long once it has loaded, then the review moves on
 // as it does when a clip ends, so a run of photos plays as a slideshow (#18).
-// Space pauses and resumes it, and zooming in pauses it.
+// Space or a click pauses and resumes it, and zooming in pauses it.
 const PHOTO_DWELL_MS = 5000;
 const dwell = { timer: null, left: 0, since: 0 };
 const dwellBar = $("#photo-dwell");
@@ -2471,7 +2471,7 @@ function startDwell() {
 function resumeDwell() {
   dwell.since = performance.now();
   dwell.timer = setTimeout(() => {
-    dwell.timer = null;
+    stopDwell();
     playOn();
   }, dwell.left);
   dwellFill.style.animationPlayState = "running";
@@ -3515,6 +3515,7 @@ $("#player-proxy").addEventListener("click", () => {
 $("#play").addEventListener("click", togglePlay);
 
 video.addEventListener("click", togglePlay);
+photoEl.addEventListener("click", toggleDwell);
 video.addEventListener("loadedmetadata", onMeta);
 video.addEventListener("timeupdate", () => {
   zoneTick();
