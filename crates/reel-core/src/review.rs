@@ -60,7 +60,7 @@ pub fn read_marks(dir: &Path) -> Vec<Mark> {
         .unwrap_or_default()
 }
 
-/// Rewrite `marks.tsv` from `marks`, atomically (temp sibling + rename). Emits
+/// Rewrite `marks.tsv` from `marks`, atomically and synced (`write_atomic`). Emits
 /// exactly the format `cut` reads; a tab/newline in a label is flattened to a
 /// space so it can't split a row. Times to millisecond precision, matching the
 /// mpv script.
@@ -75,12 +75,7 @@ pub fn write_marks(dir: &Path, marks: &[Mark]) -> std::io::Result<()> {
     }
     // Unique temp: a fixed `.partial` name lets two writers (the player autosaving
     // while a move migrates marks) publish each other's half-written body.
-    let out = dir.join("marks.tsv");
-    let tmp = crate::store::temp_sibling(&out);
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &out).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::store::write_atomic(&dir.join("marks.tsv"), &body)
 }
 
 /// Read-modify-write a trip's `marks.tsv` under the state lock. The player
@@ -335,12 +330,7 @@ pub fn write_review_state(dir: &Path, st: &ReviewState) -> std::io::Result<()> {
     for w in &st.watched {
         body.push_str(&format!("watched\t{w}\n"));
     }
-    let out = dir.join("reviewed.tsv");
-    let tmp = crate::store::temp_sibling(&out);
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &out).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::store::write_atomic(&dir.join("reviewed.tsv"), &body)
 }
 
 /// Persist the review's watched set and resume point (#55). Master paths are

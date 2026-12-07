@@ -26,17 +26,6 @@ fn valid_person(name: &str) -> bool {
     valid_trip(name)
 }
 
-/// Make `dir` a trip locally (create it + a `.reel` marker) so a pull into a trip
-/// you don't have yet still works. Mirrors `import::ensure_project`.
-fn ensure_project(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let marker = dir.join(".reel");
-    if !marker.exists() {
-        fs::write(marker, "reel project\n")?;
-    }
-    Ok(())
-}
-
 /// Who has footage in this trip's cloud that you could pull. Surveys
 /// `<remote>/<trip>/` once, groups masters by their top-level person folder, and
 /// drops your own (that's a Share, not a pull). `pulled` marks people whose
@@ -101,7 +90,7 @@ pub fn pull_person(
     rclone::remote_ok(&cfg.remote)?;
 
     let dir = cfg.lib.join(trip);
-    ensure_project(&dir).map_err(|e| format!("couldn't open trip '{trip}': {e}"))?;
+    crate::trips::ensure_trip(&dir).map_err(|e| format!("couldn't open trip '{trip}': {e}"))?;
     let dst = dir.join(person);
     let src = format!("{}/{}/{}", cfg.remote.trim_end_matches('/'), trip, person);
 

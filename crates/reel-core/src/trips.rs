@@ -39,7 +39,7 @@ pub fn trip_meta(dir: &Path, key: &str) -> Option<String> {
 /// Write `key=value` into a trip's `.reel`, replacing that key's line or
 /// appending one, and leaving every other line intact. Matches the script's
 /// `trip_meta_set` so the CLI and GUI read each other's metadata. Written through
-/// a temp sibling so a crash never leaves a half-rewritten marker.
+/// a synced temp sibling so a crash never leaves a half-rewritten marker.
 pub fn set_trip_meta(dir: &Path, key: &str, value: &str) -> std::io::Result<()> {
     let path = dir.join(".reel");
     let mut lines: Vec<String> = std::fs::read_to_string(&path)
@@ -57,11 +57,24 @@ pub fn set_trip_meta(dir: &Path, key: &str, value: &str) -> std::io::Result<()> 
     }
     let mut body = lines.join("\n");
     body.push('\n');
-    let tmp = crate::store::temp_sibling(&path);
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::store::write_atomic(&path, &body)
+}
+
+/// Make `dir` a trip: create it and drop a `.reel` marker if absent (idempotent),
+/// for import, a pull into a trip you don't have yet, and a move into a new one.
+/// The marker and the trip's own name are synced, so a power cut doesn't take a
+/// trip out of the list while its footage stays on disk.
+pub(crate) fn ensure_trip(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let marker = dir.join(".reel");
+    if !marker.exists() {
+        crate::store::write_atomic(&marker, "reel project\n")?;
+        // Best-effort, as in `write_atomic`: it costs the name's durability only.
+        if let Some(lib) = dir.parent() {
+            let _ = crate::durable::sync_dir(lib);
+        }
+    }
+    Ok(())
 }
 
 /// Share state from the `.reel` `share=` line. `Unknown` unless explicitly
