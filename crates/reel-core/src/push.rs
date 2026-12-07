@@ -56,12 +56,24 @@ const IMMUTABLE_SAME_BYTES: &str = "Timestamp mismatch between immutable objects
 /// Share's refusal for `names`, your files (relative to `src`, `<trip>/<you>`)
 /// whose name the cloud holds for a different file at `dest`. A file this
 /// computer's baseline records under that name at your file's size is one it
-/// shared itself, and the likely story is a bad copy of the same clip.
+/// shared itself, and the likely story is a bad copy of the same clip, but only
+/// when your file is the clip its ledger row records: an older build's Move could
+/// leave a file under another clip's row, and the cloud's file under that name is
+/// then that other clip, maybe its only copy, at the same size by chance (#62).
 fn already_in_cloud(cfg: &Config, trip: &str, src: &Path, dest: &str, names: &[String]) -> String {
     let base = FileSet::load(&cfg.base_path(trip));
+    let ledger = Ledger::load(&cfg.ledger_path());
     let (ours, others): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| {
-        let size = std::fs::metadata(src.join(n)).map(|m| m.len()).ok();
-        size.is_some() && base.get(&format!("{}/{n}", cfg.user)) == size
+        let rel = format!("{}/{n}", cfg.user);
+        let file = src.join(n);
+        let size = std::fs::metadata(&file).map(|m| m.len()).ok();
+        size.is_some()
+            && base.get(&rel) == size
+            && fileid_of(&file).is_ok_and(|id| {
+                ledger.rows.iter().any(|r| {
+                    r.trip == trip && r.id == id && row_rel(&r.person, &r.camera, &r.base) == rel
+                })
+            })
     });
     let named = |v: &[&String]| {
         v.iter()

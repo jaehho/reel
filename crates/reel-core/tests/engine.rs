@@ -2404,6 +2404,32 @@ fn share_after_copy_again_says_the_cloud_copy_this_computer_shared_is_the_bad_on
     assert!(!err.contains("another clip's only copy"), "{err}");
 }
 
+/// An older build's Move of a file two rows recorded could leave the file holding
+/// one clip under the other's row, with that other clip's only copy in the cloud
+/// (#62). When the two clips have one size, the refusal above took the cloud's
+/// file for a bad copy this computer shared and said to delete it.
+#[test]
+fn share_never_says_to_delete_a_cloud_clip_that_isnt_the_one_your_file_holds() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping wrong-row share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("first share ok");
+    let file = c.lib.join("bali/jaeho/gopro/GX010001.MP4");
+    fs::write(&file, vec![0xB1; 3_000_000]).unwrap();
+
+    let err = reel_core::push_trip(&c, "bali", |_| {}).expect_err("Share refuses");
+    assert!(!err.contains("rclone deletefile"), "{err}");
+    assert!(err.contains("another clip's only copy"), "{err}");
+    assert!(fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first);
+}
+
 #[test]
 fn a_clip_imported_into_an_archived_trip_never_takes_an_archived_clips_name() {
     if !have_rclone() {
