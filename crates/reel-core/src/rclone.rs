@@ -13,9 +13,12 @@ use std::process::{Command, Stdio};
 /// provably complete. `moveto` handles a single file or a whole directory and
 /// creates the destination's parents; a missing source exits non-zero, which the
 /// caller reads as "not synced". No stats needed — a move is quick and silent.
+/// `--immutable` refuses to replace a different file at the destination, which
+/// may be another clip's only copy (#61); the move then reads as not synced and
+/// stays queued, and the source stays where it is.
 pub fn move_path(src: &str, dst: &str) -> Result<bool, String> {
     Command::new("rclone")
-        .args(["moveto", src, dst])
+        .args(["moveto", "--immutable", src, dst])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -130,7 +133,21 @@ pub fn remote_ok(remote: &str) -> Result<(), String> {
 /// finishes the file in flight and starts no new one — exactly "between files".
 /// The log is drained to EOF afterwards, so the closing stats writes don't hit
 /// a broken pipe before that file has landed.
-pub fn stream<I, S>(args: I, mut on_stats: impl FnMut(&Value)) -> Result<bool, String>
+pub fn stream<I, S>(args: I, on_stats: impl FnMut(&Value)) -> Result<bool, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    stream_logged(args, on_stats, |_| {})
+}
+
+/// [`stream`], also calling `on_record` with every log record that carries no
+/// stats, such as the per-file errors.
+pub fn stream_logged<I, S>(
+    args: I,
+    mut on_stats: impl FnMut(&Value),
+    mut on_record: impl FnMut(&Value),
+) -> Result<bool, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -154,11 +171,13 @@ where
     let mut stopping = false;
 
     // Each stderr line is a JSON log record; the ones carrying a `stats` object
-    // drive progress. Non-stats lines (per-file notices) are ignored.
+    // drive progress.
     if let Some(err) = child.stderr.take() {
         for line in BufReader::new(err).lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v.get("stats").is_some() {
+                if v.get("stats").is_none() {
+                    on_record(&v);
+                } else {
                     on_stats(&v);
                     if !stopping && crate::cancel::stopped() {
                         stopping = true;

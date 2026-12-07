@@ -2238,6 +2238,119 @@ fn share_of_a_clip_the_cloud_already_holds_from_another_computer_succeeds() {
     assert_eq!((r.files, r.uploaded), (1, 0), "nothing went up again");
 }
 
+/// rclone's output for `rclone <args>`, which must succeed.
+fn rclone_out(args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("rclone")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rclone {args:?} failed");
+    out.stdout
+}
+
+/// A cloud with no hash in common with the library (rclone's crypt, here over a
+/// local folder) checks by size alone, so the upload's refusal of a different
+/// clip of the same size is all that stands between it and a trip marked shared
+/// without that clip.
+#[test]
+fn share_on_a_cloud_without_hashes_never_passes_a_refused_clip_as_shared() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping hashless cloud share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let under = d.path().join("cloud");
+    fs::create_dir_all(&under).unwrap();
+    let password = String::from_utf8(rclone_out(&["obscure", "reel"])).unwrap();
+    let crypt = format!(
+        ":crypt,remote={},password={}:",
+        under.display(),
+        password.trim()
+    );
+    let (mut one, card) = another_computer(&d.path().join("one"), &under);
+    let (mut two, card_two) = another_computer(&d.path().join("two"), &under);
+    one.remote = crypt.clone();
+    two.remote = crypt.clone();
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    reel_core::import_window(&one, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&one, "bali", |_| {}).expect("first share ok");
+
+    reformat_with_a_new_clip(&card_two);
+    reel_core::import_window(&two, "bali", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    let err = reel_core::push_trip(&two, "bali", |_| {}).expect_err("Share refuses");
+
+    assert!(err.contains("bali/jaeho/gopro/GX010001.MP4"), "{err}");
+    assert_eq!(
+        reel_core::trips::trip_meta(&two.lib.join("bali"), "share"),
+        None
+    );
+    let up = format!("{crypt}bali/jaeho/gopro/GX010001.MP4");
+    assert!(
+        rclone_out(&["cat", &up]) == first,
+        "the cloud's clip is untouched"
+    );
+}
+
+/// Move mirrors itself in the cloud with `rclone moveto`, which replaced a
+/// different file at the destination, so a computer whose records didn't know
+/// the destination trip's cloud names moved its clip over another's only copy.
+#[test]
+fn a_move_never_replaces_a_cloud_clip_its_records_dont_know() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping unknown cloud name move test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (one, card) = another_computer(&d.path().join("one"), &cloud);
+    let (two, card_two) = another_computer(&d.path().join("two"), &cloud);
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    let first = fs::read(&card).unwrap();
+    reel_core::import_window(&one, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&one, "bali", |_| {}).expect("bali share ok");
+    let second = reformat_with_a_new_clip(&card_two);
+    reel_core::import_window(&two, "java", AFTER_REFORMAT, AFTER_REFORMAT, |_| {}).unwrap();
+    reel_core::push_trip(&two, "java", |_| {}).expect("java share ok");
+
+    let master = two.lib.join("java/jaeho/gopro/GX010001.MP4");
+    let r = reel_core::move_clips(&two, &[master.display().to_string()], "bali").unwrap();
+
+    assert!(
+        !r.cloud_synced,
+        "the cloud move is refused and stays queued"
+    );
+    assert!(fs::read(cloud.join("bali/jaeho/gopro/GX010001.MP4")).unwrap() == first);
+    assert!(fs::read(cloud.join("java/jaeho/gopro/GX010001.MP4")).unwrap() == second);
+}
+
+/// A clip whose bad library copy was shared, then mended by Copy again: the cloud
+/// holds a bad copy that this computer shared, and the refusal says to delete it
+/// rather than calling it another clip's.
+#[test]
+fn share_after_copy_again_says_the_cloud_copy_this_computer_shared_is_the_bad_one() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping Copy again share test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 3_000_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    flip_byte(&c.lib.join("bali/jaeho/gopro/GX010001.MP4"), 1_500_000);
+    reel_core::push_trip(&c, "bali", |_| {}).expect("the bad copy shares");
+    let plan = reel_core::plan_reclaim(&c, None, true, |_| {}).unwrap();
+    reel_core::recopy_from_card(&c, &plan.recopy, |_| {}).expect("Copy again ok");
+
+    let err = reel_core::push_trip(&c, "bali", |_| {}).expect_err("Share refuses");
+    assert!(
+        err.contains("this computer shared it") && err.contains("rclone deletefile"),
+        "{err}"
+    );
+    assert!(!err.contains("another clip's only copy"), "{err}");
+}
+
 #[test]
 fn a_clip_imported_into_an_archived_trip_never_takes_an_archived_clips_name() {
     if !have_rclone() {
