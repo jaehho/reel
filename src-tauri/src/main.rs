@@ -115,10 +115,10 @@ fn pin_page_zoom(app: &tauri::App) {
 }
 
 /// Give the screen a resolution when its GDK backend left it unset. Broadway,
-/// the backend `scripts/dev` puts the window on, never sets one (X11, Wayland,
-/// Quartz and Win32 do), and WebKitGTK scales the page by the screen's DPI over
-/// 96: an unset -1 makes `devicePixelRatio` -1/96 and lays the page out with no
-/// width. WebKit reads it when Tauri makes the window, before the setup hook, so
+/// the backend `scripts/dev` puts the window on, never sets one (Wayland does,
+/// and X11 does from XSETTINGS or `Xft.dpi`), and WebKitGTK scales the page by
+/// the screen's DPI over 96: an unset -1 makes `devicePixelRatio` -1/96 and lays
+/// the page out with no width. WebKit reads it when Tauri makes the window, before the setup hook, so
 /// this starts GTK itself; tao's own `gtk::init` then finds it started.
 #[cfg(target_os = "linux")]
 fn default_unset_screen_dpi() {

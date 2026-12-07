@@ -27,7 +27,7 @@ This is how reel runs on the author's machine and what contributors use. The lau
 
 ```sh
 make run      # launch the app (debug) on your real library and cards — needs only cargo (UI is embedded)
-make dev      # a separate reel to try changes on; its window opens in a browser tab
+make dev      # a separate reel to try changes on, its window in a browser
 make test     # headless engine tests
 make dump     # print what the engine sees right now (trips + inserted card)
 make logs     # follow the app log
@@ -40,7 +40,7 @@ make help     # every target
 
 ### Trying a change without touching your footage
 
-`make dev` (`scripts/dev up`) builds the tree and starts a second reel with its own library, state, cache, card and cloud folders under `~/.cache/reel-dev/gui`, a private session bus that starts nothing installed, and no rclone remotes, so it can't reach your library, ledger, cards or cloud. Its window runs on a Broadway display rather than your desktop: open the address it prints (`http://127.0.0.1:8097/`) in a browser tab to use it. `scripts/dev seed` puts a fake card in it, two sessions of stand-in clips with the first already imported into `bali` and shared to the dev cloud (`--unproven` drops their hashes, as for clips imported before imports hashed). `scripts/dev snap out.png` saves the window as a picture, `make dev-down` stops it and `scripts/dev reset` deletes its folders. `REEL_DEV` picks another folder, `REEL_DEV_DISPLAY` another display, and `REEL_SRC` runs another checkout.
+`make dev` (`scripts/dev up`) builds the tree and starts a second reel with its own home, library, state, cache, card and cloud folders under `~/.cache/reel-dev/gui`, an rclone config with no remotes, and a private session bus that starts nothing installed, so it can't reach your library, ledger, cards, cloud or desktop. Its window runs on a Broadway display served on 127.0.0.1 rather than on your desktop: open the address it prints (`scripts/dev url`, `http://127.0.0.1:8097/`) in a browser to use it. `scripts/dev seed` puts a fake card in it, two sessions of stand-in clips with the first already imported into `bali` and shared to the dev cloud (`--unproven` drops their hashes, as for clips imported before imports hashed; `REEL_SEED_MB` sets the clips' size). `scripts/dev snap out.png` saves the window as a picture through headless Chrome, which gets folders of its own and no session bus. `make dev-down` stops it and `scripts/dev reset` deletes its folder. `REEL_DEV` or `REEL_DEV_NAME` picks another folder, `REEL_DEV_DISPLAY` another display, and `REEL_SRC` runs another checkout; `scripts/dev` with no command lists it all.
 
 ### When something goes wrong
 

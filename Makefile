@@ -14,7 +14,7 @@ help: ## this list
 run: ## launch the app (debug build), on your real library and cards
 	cargo run -p reel-tauri
 
-dev: ## a reel cut off from the real one, its window in a browser tab (scripts/dev up; seed, snap, reset there)
+dev: ## a reel cut off from the real one, its window in a browser (scripts/dev up; seed, snap, reset there)
 	scripts/dev up
 
 dev-down: ## stop the dev reel
