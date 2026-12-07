@@ -1921,9 +1921,12 @@ async function openShelf(t) {
     return;
   }
   const bytes = clips.reduce((n, k) => n + k.bytes, 0);
+  // The count is this computer's records, as of its last look at the cloud (#74).
+  const checked = t.sync?.lastCloudCheck;
+  const when = checked ? `checked ${ago(checked)}` : "not checked yet";
   $("#shelf-meta").textContent = `${plural(clips.length, "clip")} in the cloud · ${fmtBytes(
     bytes
-  )}. These are the pictures this computer kept of them; restore the trip to play them.`;
+  )} · ${when}. These are the pictures this computer kept of them; restore the trip to play them.`;
   const grid = $("#shelf-grid");
   let day;
   for (const k of clips) {

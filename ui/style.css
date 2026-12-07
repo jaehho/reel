@@ -1436,12 +1436,14 @@ body.reviewing {
 #player.photo .stage video {
   display: none;
 }
-/* A photo has no timeline: hide the transport (play/scrub/time), the key hints,
-   and the mark controls — leaving the stage and the filmstrip to step through.
-   The ⋯ stays: a photo is a capture you can relocate or discard like any other. */
+/* A photo has no timeline: hide the transport (play/scrub/time) and the mark
+   controls — leaving the stage and the filmstrip to step through. The ⋯ stays: a
+   photo is a capture you can relocate or discard like any other. Its key hints
+   keep only what a photo takes, so the slideshow says how to pause it (#74). */
 #player.photo .transport,
-#player.photo .keyhints,
-#player.photo #player-list {
+#player.photo #player-list,
+#player.photo .keyhints > :not(.on-photo),
+#player:not(.photo) .keyhints > .photo-only {
   display: none;
 }
 .stage-over {
