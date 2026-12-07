@@ -27,7 +27,7 @@ SRC="${REEL_SRC:-$REPO}"
 DEV="${REEL_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/reel-dev/${REEL_DEV_NAME:-gui}}"
 DISPLAY_NO="${REEL_DEV_DISPLAY:-17}"
 PORT=$((8080 + DISPLAY_NO))
-BIN="$SRC/target/debug/reel"
+BIN="${CARGO_TARGET_DIR:-$SRC/target}/debug/reel"
 
 alive() { [ -f "$DEV/$1.pid" ] && kill -0 "$(cat "$DEV/$1.pid")" 2>/dev/null; }
 
