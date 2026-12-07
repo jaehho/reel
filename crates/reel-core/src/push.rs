@@ -62,8 +62,10 @@ const IMMUTABLE_SAME_BYTES: &str = "Timestamp mismatch between immutable objects
 /// for that name records and yours isn't, your file is the stray: an older build's
 /// Move could leave a file under another clip's name, with that clip in the cloud
 /// (#62), and moving the row with the file would carry the cloud clip's record
-/// onto it (#70). Anything else may be another clip's only copy. Reading the ids
-/// takes up to 8 MiB a file each side, so each file shows as a Verify step.
+/// onto it (#70); so could damage to your copy. Anything else may be another
+/// clip's only copy. Reading the ids takes up to 8 MiB a file each side, so each
+/// file shows as a Verify step, and a name neither the baseline nor a ledger row
+/// speaks for reads none.
 fn already_in_cloud(
     cfg: &Config,
     trip: &str,
@@ -89,19 +91,22 @@ fn already_in_cloud(
         let file = src.join(n);
         let rel = format!("{}/{n}", cfg.user);
         let size = std::fs::metadata(&file).map(|m| m.len()).ok();
-        let yours = fileid_of(&file).ok();
-        let cloud = rclone::fileid_at(&format!("{dest}/{n}"));
+        let shared = size.is_some() && base.get(&rel) == size;
         let recorded = ledger
             .rows
             .iter()
             .find(|r| r.trip == trip && row_rel(&r.person, &r.camera, &r.base) == rel)
             .map(|r| r.id.clone());
-        if yours.is_some() && yours == cloud && size.is_some() && base.get(&rel) == size {
-            ours.push(n);
-        } else if cloud.is_some() && recorded == cloud && yours != cloud {
-            strays.push(n);
-        } else {
-            others.push(n);
+        let cloud = (shared || recorded.is_some())
+            .then(|| rclone::fileid_at(&format!("{dest}/{n}")))
+            .flatten();
+        let yours = cloud.as_ref().and_then(|_| fileid_of(&file).ok());
+        match (cloud, yours) {
+            (Some(cloud), Some(yours)) if yours == cloud && shared => ours.push(n),
+            (Some(cloud), Some(yours)) if recorded == Some(cloud.clone()) && yours != cloud => {
+                strays.push(n)
+            }
+            _ => others.push(n),
         }
     }
     let named = |v: &[&String]| {
@@ -121,10 +126,11 @@ fn already_in_cloud(
     }
     if !strays.is_empty() {
         why.push(format!(
-            "your file {} isn't the clip this computer's records give its name; the cloud's file \
-             under that name is, so Share leaves it. Rename your file, and its path in marks.tsv if it \
-             has marks, to a name neither the trip nor the cloud holds, but not its row in imported.tsv, \
-             which records the cloud's clip; then Share",
+            "under {}, the cloud holds the clip this computer's records give that name, and your file \
+             is another clip or a damaged copy of it, so Share leaves the cloud's. If the card reclaim \
+             offers Copy again for that clip, use it: it mends a damaged copy. Otherwise rename your \
+             file, and its path in marks.tsv if it has marks, to a name neither the trip nor the cloud \
+             holds, but not its row in imported.tsv, which records the cloud's clip; then Share",
             named(&strays)
         ));
     }

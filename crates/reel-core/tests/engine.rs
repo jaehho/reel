@@ -2255,6 +2255,11 @@ fn share_never_replaces_a_cloud_clip_its_records_dont_know() {
         "the cloud's clip is untouched"
     );
     assert!(err.contains("bali/jaeho/gopro/GX010001.MP4"), "{err}");
+    // Its row records the new clip, not the cloud's: neither ours nor a stray.
+    assert!(
+        err.contains("another clip's only copy") && !err.contains("damaged copy"),
+        "{err}"
+    );
     assert_eq!(
         reel_core::trips::trip_meta(&other.lib.join("bali"), "share"),
         None,
@@ -2621,7 +2626,7 @@ fn share_never_says_to_delete_a_cloud_clip_that_isnt_the_one_your_file_holds() {
     };
     // The row and the cloud are the first clip; only the file differs, so the
     // file is what moves, without the row (#70).
-    refusal("isn't the clip this computer's records give its name");
+    refusal("a damaged copy of it");
     let held = fileid_of(&file).unwrap();
     Ledger::update(&c.ledger_path(), |l| l.rows[0].id = held.clone()).unwrap();
     refusal("another clip's only copy");
