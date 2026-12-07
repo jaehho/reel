@@ -7358,16 +7358,56 @@ fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
     let size = fs::metadata(&theirs).unwrap().len();
     reel_core::store::FileSet::update(&c.base_path("bali"), |b| b.insert(rel, size)).unwrap();
 
-    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    // A proxy Review built is no clip to keep a poster of.
+    touch(
+        &c.lib.join("bali/.proxies/mina__dji__DJI_0009.mp4"),
+        0xC0,
+        1000,
+        FIRST,
+    );
+    let reviewed = reel_core::review_playlist(&c, "bali").unwrap();
+    let shown_as = reviewed
+        .clips
+        .iter()
+        .find(|k| k.master == theirs.display().to_string())
+        .map(|k| k.fileid.clone())
+        .expect("Review shows Mina's clip");
+
+    let mut posters = 0;
+    reel_core::commit_archive(&c, "bali", |p| {
+        if p.phase == reel_core::model::ArchivePhase::Posters {
+            posters = p.total;
+        }
+    })
+    .expect("archive ok");
+    assert_eq!(posters, 2, "a poster each for your clip and Mina's");
+    // A second archive, refused for a photo not yet shared, finds nothing of
+    // Mina's on disk, and keeps what the first recorded of her clip.
+    touch(
+        &c.lib.join("bali/jaeho/phone/IMG_0001.JPG"),
+        0xD0,
+        1000,
+        FIRST,
+    );
+    let _ = reel_core::commit_archive(&c, "bali", |_| {});
     let clips = reel_core::cloud_clips(&c, "bali").unwrap();
     let kept = clips
         .iter()
         .find(|k| k.item.rel == rel)
         .expect("Mina's clip is listed");
     assert_eq!(kept.captured, Some(shot));
-    let id = kept.fileid.as_deref().expect("a poster id");
+    assert_eq!(
+        kept.fileid.as_deref(),
+        Some(shown_as.as_str()),
+        "under Review's id"
+    );
     assert!(
-        reel_core::thumbs::poster_path(&c, id).is_file(),
+        reel_core::thumbs::poster_path(&c, &shown_as).is_file(),
         "its poster was kept"
     );
+    // The record is no footage of the trip's, so it doesn't keep a merge's source
+    // from folding away once the photo still here has moved.
+    make_trip(&c.lib, "java");
+    reel_core::merge_trips(&c, "bali", "java").expect("merge ok");
+    assert!(!c.lib.join("bali").exists(), "bali folded into java");
 }

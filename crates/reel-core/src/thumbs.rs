@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long one poster's ffmpeg may run. A poster is one frame; an ffmpeg still
-/// running after this is stuck (a hung read, a decoder spinning), and archive
+/// How long one poster's ffmpegs may run, all attempts together. A poster is one
+/// frame; an ffmpeg still running after this is stuck (a hung read, a decoder spinning), and archive
 /// waits on each poster before it frees anything, in a dialog that can't be
 /// dismissed meanwhile (#67).
 const POSTER_LIMIT: Duration = Duration::from_secs(30);
@@ -26,8 +26,10 @@ fn finished_within(cmd: &mut Command, limit: Duration) -> bool {
             Ok(Some(status)) => return status.success(),
             Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
             _ => {
+                // Reaped apart: a process stuck in a kernel read dies only once
+                // the read returns, and the caller shouldn't wait for that.
                 let _ = child.kill();
-                let _ = child.wait();
+                std::thread::spawn(move || child.wait());
                 return false;
             }
         }
@@ -75,7 +77,12 @@ pub fn ensure_poster(cfg: &Config, clip: &Path, fileid: &str) -> Option<PathBuf>
     // cache key is a content id that never changes. Two concurrent `thumb` calls
     // for one fileid — the UI runs three at a time plus an unqueued fourth from the
     // player — could also interleave on a single output path.
+    let deadline = Instant::now() + POSTER_LIMIT;
     for seek in attempts {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
         let tmp = crate::store::temp_sibling_keep_ext(&out);
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-y", "-loglevel", "error"]);
@@ -97,7 +104,7 @@ pub fn ensure_poster(cfg: &Config, clip: &Path, fileid: &str) -> Option<PathBuf>
             .arg(&tmp)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if finished_within(&mut cmd, POSTER_LIMIT)
+        if finished_within(&mut cmd, left)
             && nonempty_file(&tmp)
             && std::fs::rename(&tmp, &out).is_ok()
         {

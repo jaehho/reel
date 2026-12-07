@@ -47,7 +47,6 @@ fn dir_bytes(dir: &Path) -> u64 {
 /// `audio/`, `titles/` or `renders/` folder beside it is the natural way to work.
 /// A directory holding anything that isn't a master or a known cache stays.
 fn raw_dirs(dir: &Path) -> Vec<PathBuf> {
-    const CACHES: [&str; 2] = ["_sheets", ".proxies"];
     let mut v = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.filter_map(|e| e.ok()) {
@@ -59,12 +58,20 @@ fn raw_dirs(dir: &Path) -> Vec<PathBuf> {
             if name == "clips" {
                 continue;
             }
-            if CACHES.contains(&name) || holds_only_masters(&p) {
+            if is_cache(&p) || holds_only_masters(&p) {
                 v.push(p);
             }
         }
     }
     v
+}
+
+/// A trip's folder of contact sheets or review proxies, which reel rebuilds.
+fn is_cache(d: &Path) -> bool {
+    matches!(
+        d.file_name().and_then(|s| s.to_str()),
+        Some("_sheets" | ".proxies")
+    )
 }
 
 /// The camera's own sidecars: its native proxy and thumbnail. Worthless without
@@ -172,8 +179,7 @@ fn verified_raw_dirs(
     let mut freeable = Vec::new();
     let mut any_backed = false;
     for d in raw_dirs(dir) {
-        let name = d.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "_sheets" || name == ".proxies" {
+        if is_cache(&d) {
             freeable.push(d);
             continue;
         }
@@ -216,9 +222,12 @@ fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(Archiv
         .filter(|r| r.trip == trip)
         .map(|r| (row_rel(&r.person, &r.camera, &r.base), r.id.as_str()))
         .collect();
-    let mut unledgered = Vec::new();
+    // An earlier archive's entries stay: the clips it freed aren't here to be
+    // found again, and this archive may yet fail its cloud check.
+    let mut kept = kept_posters(dir);
     let clips: Vec<(PathBuf, String)> = raw_dirs(dir)
         .iter()
+        .filter(|d| !is_cache(d))
         .flat_map(|d| masters_in(d))
         .filter_map(|m| {
             let rel = rel_of(&m, dir)?;
@@ -226,18 +235,21 @@ fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(Archiv
                 Some(id) => id.to_string(),
                 None => {
                     let id = quick_fileid(&m);
-                    unledgered.push(format!("{rel}\t{id}\t{}\n", captured_at(&m)));
+                    kept.insert(rel, (id.clone(), captured_at(&m)));
                     id
                 }
             };
             Some((m, id))
         })
         .collect();
-    let kept = dir.join(KEPT_POSTERS);
-    if unledgered.is_empty() {
-        let _ = fs::remove_file(&kept);
-    } else {
-        let _ = crate::store::write_atomic(&kept, &unledgered.concat());
+    if !kept.is_empty() {
+        let mut rows: Vec<_> = kept.iter().collect();
+        rows.sort();
+        let body: String = rows
+            .iter()
+            .map(|(rel, (id, at))| format!("{rel}\t{id}\t{at}\n"))
+            .collect();
+        let _ = crate::store::write_atomic(&dir.join(KEPT_POSTERS), &body);
     }
     for (i, (master, id)) in clips.iter().enumerate() {
         on(ArchiveProgress {
@@ -257,7 +269,7 @@ fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(Archiv
 /// Beside an archived trip's `.reel`: rel, poster id and capture time of each clip
 /// archive freed that the ledger doesn't know (a friend's), which the archived
 /// trip's footage view has nowhere else to find (#66).
-const KEPT_POSTERS: &str = ".reel-posters.tsv";
+pub(crate) const KEPT_POSTERS: &str = ".reel-posters.tsv";
 
 /// [`KEPT_POSTERS`] of the trip at `dir`: rel → (poster id, capture time).
 pub(crate) fn kept_posters(dir: &Path) -> HashMap<String, (String, i64)> {

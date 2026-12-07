@@ -889,7 +889,8 @@ fn carry_orphan_cuts(src_dir: &Path, dst_dir: &Path, src_trip: &str) {
 }
 
 /// Does this trip still hold something that can't be rebuilt? Caches
-/// (`.proxies/`, `_sheets/`), the `.reel` marker, `marks.tsv` (already migrated),
+/// (`.proxies/`, `_sheets/`), the `.reel` marker, archive's record of the posters
+/// it kept (of clips the merge leaves behind), `marks.tsv` (already migrated),
 /// Cut's `clips/.manifest` and a `.kdenlive` project (regenerated from marks on
 /// demand) are all disposable; anything else is the user's and blocks the
 /// fold-away.
@@ -905,8 +906,10 @@ fn holds_originals(dir: &Path) -> bool {
                 .components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some(".proxies") | Some("_sheets")));
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let meta = matches!(name, ".reel" | "marks.tsv" | crate::cut::MANIFEST)
-                || p.extension().and_then(|s| s.to_str()) == Some("kdenlive");
+            let meta = matches!(
+                name,
+                ".reel" | "marks.tsv" | crate::cut::MANIFEST | crate::archive::KEPT_POSTERS
+            ) || p.extension().and_then(|s| s.to_str()) == Some("kdenlive");
             !derived && !meta
         })
 }

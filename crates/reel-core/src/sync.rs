@@ -478,7 +478,7 @@ fn cloud_only_items(
 /// an archived trip's footage can be looked through with nothing coming back down
 /// (#17): the content id keys the poster cache, which outlives the footage, and
 /// the capture time orders the clips. A clip this computer never imported (a
-/// friend's) has neither. Network-free, like `brief`.
+/// friend's) takes both from what archive kept of it. Network-free, like `brief`.
 pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<Vec<CloudClip>, String> {
     if !valid_trip(trip) {
         return Err(format!("not a trip name: {trip:?}"));
