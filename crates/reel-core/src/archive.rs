@@ -12,7 +12,7 @@
 
 use crate::config::Config;
 use crate::ledger::Ledger;
-use crate::media::masters_in;
+use crate::media::{captured_at, masters_in, quick_fileid};
 use crate::model::{ArchivePhase, ArchivePlan, ArchiveProgress, ArchiveResult};
 use crate::organize::row_rel;
 use crate::rclone;
@@ -201,12 +201,13 @@ fn verified_raw_dirs(
     Ok(freeable)
 }
 
-/// Make sure the poster cache holds a picture of every clip of the trip the
-/// ledger knows, before archive frees them, so the archived trip's footage can
-/// still be looked through (#17): the cache is keyed by content id and outlives
-/// the files. A poster some view already drew is a cache hit; one ffmpeg can't
-/// make leaves that clip's tile blank and the archive goes on. A clip with no
-/// ledger row (a friend's) has no id to find its poster by afterwards.
+/// Make sure the poster cache holds a picture of every clip of the trip before
+/// archive frees them, so the archived trip's footage can still be looked through
+/// (#17): the cache outlives the files. A clip the ledger knows is keyed by its
+/// content id; one it doesn't (a friend's) by the id Review gave it, recorded in
+/// [`KEPT_POSTERS`] with its capture time (#66). A poster some view already drew
+/// is a cache hit; one ffmpeg can't make leaves that clip's tile blank and the
+/// archive goes on.
 fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(ArchiveProgress)) {
     let ledger = Ledger::load(&cfg.ledger_path());
     let ids: HashMap<String, &str> = ledger
@@ -215,14 +216,29 @@ fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(Archiv
         .filter(|r| r.trip == trip)
         .map(|r| (row_rel(&r.person, &r.camera, &r.base), r.id.as_str()))
         .collect();
-    let clips: Vec<(PathBuf, &str)> = raw_dirs(dir)
+    let mut unledgered = Vec::new();
+    let clips: Vec<(PathBuf, String)> = raw_dirs(dir)
         .iter()
         .flat_map(|d| masters_in(d))
         .filter_map(|m| {
-            let id = *ids.get(&rel_of(&m, dir)?)?;
+            let rel = rel_of(&m, dir)?;
+            let id = match ids.get(&rel) {
+                Some(id) => id.to_string(),
+                None => {
+                    let id = quick_fileid(&m);
+                    unledgered.push(format!("{rel}\t{id}\t{}\n", captured_at(&m)));
+                    id
+                }
+            };
             Some((m, id))
         })
         .collect();
+    let kept = dir.join(KEPT_POSTERS);
+    if unledgered.is_empty() {
+        let _ = fs::remove_file(&kept);
+    } else {
+        let _ = crate::store::write_atomic(&kept, &unledgered.concat());
+    }
     for (i, (master, id)) in clips.iter().enumerate() {
         on(ArchiveProgress {
             phase: ArchivePhase::Posters,
@@ -236,6 +252,24 @@ fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(Archiv
         done: clips.len() as u64,
         total: clips.len() as u64,
     });
+}
+
+/// Beside an archived trip's `.reel`: rel, poster id and capture time of each clip
+/// archive freed that the ledger doesn't know (a friend's), which the archived
+/// trip's footage view has nowhere else to find (#66).
+const KEPT_POSTERS: &str = ".reel-posters.tsv";
+
+/// [`KEPT_POSTERS`] of the trip at `dir`: rel → (poster id, capture time).
+pub(crate) fn kept_posters(dir: &Path) -> HashMap<String, (String, i64)> {
+    fs::read_to_string(dir.join(KEPT_POSTERS))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (rel, id, at) = (f.next()?, f.next()?, f.next()?.parse().ok()?);
+            Some((rel.to_string(), (id.to_string(), at)))
+        })
+        .collect()
 }
 
 /// The masters inside a set of dirs, for the count in the result.

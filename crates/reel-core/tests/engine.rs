@@ -7318,3 +7318,56 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     assert_eq!(pl.last, None);
     assert!(pl.watched.is_empty());
 }
+
+/// A friend's clip, pulled from the cloud, has no ledger row on this computer, so
+/// once archived its tile had no poster to show and no capture time (#66).
+/// Archive now keeps both for it, under the id Review gave its poster.
+#[test]
+fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
+    if !have_rclone() || !have_ffmpeg() {
+        eprintln!("rclone or ffmpeg not found; skipping friend's poster test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    // A clip of Mina's, as a Pull leaves it: in the trip, the cloud and the baseline.
+    let rel = "mina/dji/DJI_0009.MP4";
+    let theirs = c.lib.join("bali").join(rel);
+    fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=15:duration=2")
+        .args(["-pix_fmt", "yuv420p", "-f", "mp4"])
+        .arg(&theirs)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(made, "ffmpeg should synth a test clip");
+    let shot = FIRST + 600;
+    File::options()
+        .write(true)
+        .open(&theirs)
+        .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(shot as u64)))
+        .unwrap();
+    let up = cloud.join("bali").join(rel);
+    fs::create_dir_all(up.parent().unwrap()).unwrap();
+    fs::copy(&theirs, &up).unwrap();
+    let size = fs::metadata(&theirs).unwrap().len();
+    reel_core::store::FileSet::update(&c.base_path("bali"), |b| b.insert(rel, size)).unwrap();
+
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    let clips = reel_core::cloud_clips(&c, "bali").unwrap();
+    let kept = clips
+        .iter()
+        .find(|k| k.item.rel == rel)
+        .expect("Mina's clip is listed");
+    assert_eq!(kept.captured, Some(shot));
+    let id = kept.fileid.as_deref().expect("a poster id");
+    assert!(
+        reel_core::thumbs::poster_path(&c, id).is_file(),
+        "its poster was kept"
+    );
+}
