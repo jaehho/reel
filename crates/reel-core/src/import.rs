@@ -30,9 +30,6 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
-/// Read/write granularity, and how often progress ticks.
-const COPY_CHUNK: usize = 4 * 1024 * 1024;
-
 /// A trip name comes from the UI; keep it a single path segment so it can't climb
 /// out of the library root.
 fn valid_trip(name: &str) -> bool {
@@ -249,7 +246,7 @@ pub(crate) fn copy_clip(
     {
         let mut r = File::open(src)?;
         let w = tmp.as_file_mut();
-        let mut buf = vec![0u8; COPY_CHUNK];
+        let mut buf = vec![0u8; durable::READ_CHUNK];
         let mut done = 0u64;
         loop {
             let n = r.read(&mut buf)?;

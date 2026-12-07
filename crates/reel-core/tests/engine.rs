@@ -1468,6 +1468,52 @@ fn the_wipe_gate_catches_a_local_copy_that_changed_after_import() {
     assert_eq!(plan.recopy, changed, "its card file can mend it");
 }
 
+/// The Matching stage's bar counts bytes, so its total must be what the hashing
+/// reads: a local copy per clip, and for a row with no hash its card file too.
+#[test]
+fn the_reclaims_matching_bar_ends_at_the_bytes_it_hashed() {
+    use reel_core::model::WipePhase;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let dcim = d.path().join("card/DCIM");
+    let c = cfg(&lib, &d.path().join("state"), Some(dcim.clone()));
+    seed_imported(
+        &c,
+        &dcim,
+        None,
+        "bali",
+        "dji",
+        "DJI_0001.MP4",
+        0xA1,
+        300_000,
+        1_700_000_000,
+    );
+    let card = dcim.join("DJI_0002.MP4");
+    touch(&card, 0xB2, 500_000, 1_700_000_300);
+    touch(
+        &lib.join("bali/jaeho/dji/DJI_0002.MP4"),
+        0xB2,
+        500_000,
+        1_700_000_300,
+    );
+    let mut rows = fs::read_to_string(c.ledger_path()).unwrap();
+    rows.push_str(&format!(
+        "{}\tbali\tjaeho\tdji\tDJI_0002.MP4\t500000\t1700000300\tx\n",
+        fileid_of(&card).unwrap()
+    ));
+    fs::write(c.ledger_path(), rows).unwrap();
+
+    let mut seen: Vec<(u64, u64)> = Vec::new();
+    reel_core::plan_reclaim(&c, None, true, |p| {
+        if matches!(p.phase, WipePhase::Match) {
+            seen.push((p.bytes_done, p.bytes_total));
+        }
+    })
+    .unwrap();
+    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(1_300_000, 1_300_000)));
+}
+
 #[test]
 fn the_wipe_gate_refuses_a_legacy_row_until_card_and_copy_are_compared() {
     let d = tempfile::tempdir().unwrap();

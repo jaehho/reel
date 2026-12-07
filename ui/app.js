@@ -1479,14 +1479,33 @@ function setCBar(frac) {
   cBar.style.transform = `scaleX(${Math.max(0, Math.min(1, frac))})`;
 }
 
-// Progress shape is shared: {done,total} always; reclaim also sends {phase,label}.
+// When the reclaim's hashing started and how much it had hashed then, for its
+// rate and time left; reset whenever another stage reports.
+let hashFrom = null;
+
+// Progress shape is shared: {done,total} always; reclaim also sends {phase,label},
+// and in its match phase {bytesDone,bytesTotal}: each clip takes seconds to hash,
+// so that bar counts bytes, with the rate and the time left.
 function onCheckProgress(p) {
-  cCount.textContent = p.total ? `${p.done}/${p.total}` : "";
+  if (p.phase === "match" && p.bytesTotal) {
+    const now = performance.now();
+    hashFrom ??= { t: now, b: p.bytesDone };
+    const secs = (now - hashFrom.t) / 1000;
+    const rate = secs > 1 ? (p.bytesDone - hashFrom.b) / secs : 0;
+    const bits = [`${p.done} of ${plural(p.total, "clip")}`, `${fmtBytes(p.bytesDone)} of ${fmtBytes(p.bytesTotal)}`];
+    if (rate) bits.push(fmtRate(rate), `${fmtEta((p.bytesTotal - p.bytesDone) / rate)} left`);
+    cStage.textContent = `Comparing ${p.label} with your library…`;
+    cCount.textContent = bits.join("  ·  ");
+    setCBar(p.bytesDone / p.bytesTotal);
+    return;
+  }
+  hashFrom = null;
+  cCount.textContent = p.total ? `${p.done} of ${p.total}` : "";
   cStage.textContent =
-    p.phase === "match"
-      ? p.label
-        ? `Matching ${p.label} with your library…`
-        : "Matching card files…"
+    p.phase === "identify"
+      ? "Reading the card…"
+      : p.phase === "match"
+      ? "Comparing card files with your library…"
       : p.label
       ? `Verifying ${p.label} in the cloud…`
       : "Verifying in the cloud…";
