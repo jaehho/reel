@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# A reel to try changes on, cut off from the real one: its own home, library,
+# state, cache, config, card and cloud folders, an rclone config with no
+# remotes, a private session bus that starts nothing installed, and its window
+# on a Broadway display (GTK's HTML5 backend) served on 127.0.0.1 instead of
+# the desktop, so it can't take focus or show on screen.
+#
+#   scripts/dev up                 build, then broadwayd, the bus and the app
+#   scripts/dev url                the address of the page that shows the window; open it
+#                                  in a browser (Broadway serves one viewer at a time)
+#   scripts/dev seed [--unproven]  a fake card with two sessions, the first imported into
+#                                  `bali` and shared to the dev cloud; --unproven drops the
+#                                  hashes the import recorded, as for clips from before
+#                                  hashing. REEL_SEED_MB sets each clip's size (default 32)
+#   scripts/dev snap FILE.png [X,Y|WAIT_MS ...]
+#                                  the window as a PNG through headless Chrome, after
+#                                  clicking each X,Y (page pixels) or waiting WAIT_MS in turn
+#   scripts/dev down               stop this instance's app, bus and broadwayd, by the PIDs it recorded
+#   scripts/dev reset              down, then delete this instance's folder
+#
+# REEL_DEV (default ~/.cache/reel-dev/<REEL_DEV_NAME, or "gui">) holds it all; it
+# must be a new folder or one scripts/dev made. REEL_SRC builds and runs another
+# checkout, into CARGO_TARGET_DIR when that is set. REEL_DEV_DISPLAY picks the
+# Broadway display (default 17); its page is on port 8080 + the display.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="${REEL_SRC:-$REPO}"
+DEV="${REEL_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/reel-dev/${REEL_DEV_NAME:-gui}}"
+DISPLAY_NO="${REEL_DEV_DISPLAY:-17}"
+PORT=$((8080 + DISPLAY_NO))
+BIN="${CARGO_TARGET_DIR:-$SRC/target}/debug/reel"
+# Left in every folder scripts/dev makes; reset deletes only a folder that has it.
+MARK="$DEV/.reel-dev"
+BROADWAYD="$(readlink -f "$(command -v broadwayd)")"
+BUS="$(readlink -f "$(command -v dbus-run-session)")"
+
+# Whether the pid file NAME still names the program EXE: once a process exits,
+# its PID can go to another.
+alive() {
+  local pid
+  pid="$(cat "$DEV/$1.pid" 2>/dev/null)" || return 1
+  [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$2" ]
+}
+
+# The app's whole environment. Everything the app reads from the environment
+# points into $DEV: the card roots too, or it would look under /run/media for
+# the real card. The dead proxy makes a request that gets past the empty rclone
+# config fail instead of reaching a server. An array, not a function, so
+# `"${APP_ENV[@]}" cmd &` leaves `$!` the command's own PID.
+APP_ENV=(
+  env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS
+  HOME="$DEV/home" USER=dev
+  XDG_CONFIG_HOME="$DEV/config" XDG_STATE_HOME="$DEV/state"
+  XDG_CACHE_HOME="$DEV/cache" XDG_DATA_HOME="$DEV/data" XDG_RUNTIME_DIR="$DEV/run"
+  REEL_DEV="$DEV" REEL_LIB="$DEV/lib" REEL_REMOTE="$DEV/cloud" REEL_USER=dev
+  DJI_SD="$DEV/card/DCIM" GOPRO_SD="$DEV/card-gopro/DCIM"
+  RCLONE_CONFIG="$DEV/config/rclone/rclone.conf"
+  ALL_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1
+  GDK_BACKEND=broadway BROADWAY_DISPLAY=":$DISPLAY_NO"
+)
+
+dirs() {
+  if [ -d "$DEV" ] && [ ! -e "$MARK" ] && [ -n "$(ls -A "$DEV")" ]; then
+    echo "$DEV holds files scripts/dev didn't make; set REEL_DEV to a new folder" >&2
+    exit 1
+  fi
+  mkdir -p "$DEV"/{home,config/rclone,state,cache,data/dbus-1/services,lib,cloud,card/DCIM}
+  touch "$MARK"
+  : > "$DEV/config/rclone/rclone.conf"
+  mkdir -p -m 700 "$DEV/run"
+}
+
+# One scripts/dev at a time on a folder: two `up`s would both start an app. The
+# lock lasts as long as fd 9 is open, so what `up` leaves running closes it.
+lock() {
+  exec 9> "$DEV/lock"
+  flock -n 9 || { echo "another scripts/dev is working on $DEV" >&2; exit 1; }
+}
+
+# A bus that only starts services from its own empty folder. A plain
+# dbus-run-session also reads /usr/share/dbus-1/services and the user's own,
+# where the notification daemon and the portals live.
+bus_conf() {
+  cat > "$DEV/session.conf" <<CONF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=$DEV/run</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+  <servicedir>$DEV/data/dbus-1/services</servicedir>
+</busconfig>
+CONF
+}
+
+listening() { ss -ltnH "sport = :$PORT" | grep -q .; }
+
+up() {
+  dirs
+  lock
+  cargo build --manifest-path "$SRC/Cargo.toml" -p reel-tauri
+  bus_conf
+  if ! alive broadway "$BROADWAYD"; then
+    if listening; then
+      echo "port $PORT is taken; set REEL_DEV_DISPLAY to another display" >&2
+      exit 1
+    fi
+    XDG_RUNTIME_DIR="$DEV/run" setsid broadwayd --address 127.0.0.1 --port "$PORT" ":$DISPLAY_NO" \
+      > "$DEV/broadway.log" 2>&1 < /dev/null 9>&- &
+    echo $! > "$DEV/broadway.pid"
+    for _ in $(seq 30); do listening && break; sleep 0.1; done
+    if ! alive broadway "$BROADWAYD" || ! listening; then
+      echo "broadwayd didn't start:" >&2
+      tail -n 5 "$DEV/broadway.log" >&2
+      exit 1
+    fi
+  fi
+  if alive bus "$BUS"; then
+    echo "the dev reel was already running; scripts/dev down, then up, restarts it on this build"
+  else
+    "${APP_ENV[@]}" setsid dbus-run-session --config-file="$DEV/session.conf" -- "$BIN" \
+      > "$DEV/reel.log" 2>&1 < /dev/null 9>&- &
+    echo $! > "$DEV/bus.pid"
+    sleep 1
+    if ! alive bus "$BUS"; then
+      echo "reel exited as it started:" >&2
+      tail -n 20 "$DEV/reel.log" >&2
+      exit 1
+    fi
+  fi
+  echo "up: $DEV (log: $DEV/reel.log)"
+  echo "window: http://127.0.0.1:$PORT/"
+}
+
+# Wait up to 3 s for the bus to exit, which it does once the app has.
+bus_gone() {
+  for _ in $(seq 30); do alive bus "$BUS" || return 0; sleep 0.1; done
+  return 1
+}
+
+down() {
+  if alive bus "$BUS"; then
+    local bus app
+    bus="$(cat "$DEV/bus.pid")"
+    app="$(pgrep -P "$bus" -x reel || true)"
+    if [ -n "$app" ]; then
+      kill "$app"
+      bus_gone || kill -KILL "$app" 2>/dev/null || true
+    fi
+    bus_gone || kill "$bus"
+  fi
+  if alive broadway "$BROADWAYD"; then
+    kill "$(cat "$DEV/broadway.pid")"
+  fi
+  rm -f "$DEV/bus.pid" "$DEV/broadway.pid"
+  echo "down: $DEV"
+}
+
+usage() {
+  sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+  exit 2
+}
+
+case "${1:-}" in
+  up) up ;;
+  url) echo "http://127.0.0.1:$PORT/" ;;
+  seed)
+    shift
+    dirs
+    lock
+    # A checkout from before seed existed is seeded from this one: the folders
+    # and ledger it writes are the same.
+    SEED_SRC="$SRC"
+    [ -f "$SRC/crates/reel-core/examples/seed.rs" ] || SEED_SRC="$REPO"
+    cargo build --manifest-path "$SEED_SRC/Cargo.toml" -p reel-core --example seed
+    "${APP_ENV[@]}" "${CARGO_TARGET_DIR:-$SEED_SRC/target}/debug/examples/seed" "$@"
+    ;;
+  snap)
+    shift
+    [ $# -ge 1 ] || usage
+    alive bus "$BUS" || { echo "not up; run scripts/dev up first" >&2; exit 1; }
+    # Chrome gets folders of its own and no session bus or display, so it
+    # can't reach the desktop's keyring, portals or screen.
+    mkdir -p "$DEV/chrome-env"
+    env -u DBUS_SESSION_BUS_ADDRESS -u DISPLAY -u WAYLAND_DISPLAY \
+      HOME="$DEV/chrome-env" XDG_CONFIG_HOME="$DEV/chrome-env/config" \
+      XDG_CACHE_HOME="$DEV/chrome-env/cache" XDG_DATA_HOME="$DEV/chrome-env/data" \
+      XDG_RUNTIME_DIR="$DEV/run" \
+      node "$REPO/scripts/dev-snap.mjs" "http://127.0.0.1:$PORT/" "$DEV/chrome" "$@"
+    ;;
+  down)
+    [ -d "$DEV" ] || { echo "down: nothing at $DEV"; exit 0; }
+    lock
+    down
+    ;;
+  reset)
+    [ -d "$DEV" ] || { echo "reset: nothing at $DEV"; exit 0; }
+    [ -e "$MARK" ] || { echo "$DEV wasn't made by scripts/dev; leaving it" >&2; exit 1; }
+    lock
+    down
+    rm -rf "$DEV"
+    echo "reset: $DEV"
+    ;;
+  *) usage ;;
+esac

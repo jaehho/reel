@@ -114,6 +114,26 @@ fn pin_page_zoom(app: &tauri::App) {
     });
 }
 
+/// Give the screen a resolution when its GDK backend left it unset. Broadway,
+/// the backend `scripts/dev` puts the window on, never sets one (Wayland does,
+/// and X11 does from XSETTINGS or `Xft.dpi`), and WebKitGTK scales the page by
+/// the screen's DPI over 96: an unset -1 makes `devicePixelRatio` -1/96 and lays
+/// the page out with no width. WebKit reads it when Tauri makes the window, before the setup hook, so
+/// this starts GTK itself; tao's own `gtk::init` then finds it started.
+#[cfg(target_os = "linux")]
+fn default_unset_screen_dpi() {
+    /// CSS's inch is 96 px, so this DPI leaves the page at its own scale.
+    const CSS_DPI: f64 = 96.0;
+    if gtk::init().is_err() {
+        return;
+    }
+    if let Some(screen) = gtk::gdk::Screen::default() {
+        if screen.resolution() < 0.0 {
+            screen.set_resolution(CSS_DPI);
+        }
+    }
+}
+
 fn main() {
     // Before anything that might fail: stderr dies with the terminal, and most of
     // reel's work happens on background threads whose panics nobody ever sees.
@@ -136,6 +156,9 @@ fn main() {
     let clip_base = clip_server::start().expect("failed to start clip server");
     eprintln!("reel: serving clips on {clip_base}");
     reel_core::log::info("tauri", &format!("clip server on {clip_base}"));
+
+    #[cfg(target_os = "linux")]
+    default_unset_screen_dpi();
 
     tauri::Builder::default()
         .setup(|_app| {

@@ -2,7 +2,7 @@
 # The frontend is static and embedded at compile time, so `cargo run` is all you
 # need to launch the app; npm/tauri-cli only come in for release bundling.
 
-.PHONY: help run test test-live lint build install uninstall package fmt clean dump logs errors perf reproxy
+.PHONY: help run dev dev-down test test-live lint build install uninstall package fmt clean dump logs errors perf reproxy
 
 PREFIX  ?= $(HOME)/.local
 DATADIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)
@@ -11,8 +11,14 @@ REEL_LOG := $(or $(XDG_STATE_HOME),$(HOME)/.local/state)/reel/log/reel.jsonl
 help: ## this list
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t18
 
-run: ## launch the app (debug build)
+run: ## launch the app (debug build), on your real library and cards
 	cargo run -p reel-tauri
+
+dev: ## a reel cut off from the real one, its window in a browser (scripts/dev up; seed, snap, reset there)
+	scripts/dev up
+
+dev-down: ## stop the dev reel
+	scripts/dev down
 
 test: test-live ## engine + UI-logic tests — headless, fast, no GUI deps
 	cargo test -p reel-core
