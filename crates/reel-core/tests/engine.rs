@@ -101,6 +101,7 @@ fn clusters_on_the_gap() {
         photo: false,
         owner: owner.map(|s| s.to_string()),
         discarded: false,
+        proven: true,
         clip: ClipRef {
             path: format!("c{at}.mp4"),
             fileid: format!("id{at}"),
@@ -131,6 +132,7 @@ fn photos_cluster_with_videos_by_time() {
         photo,
         owner: owner.map(|s| s.to_string()),
         discarded: false,
+        proven: true,
         clip: ClipRef {
             path: format!("c{at}.{}", if photo { "jpg" } else { "mp4" }),
             fileid: format!("id{at}"),
@@ -692,20 +694,25 @@ fn shared_owner_makes_a_card_session_safe() {
     fs::create_dir_all(&owner).unwrap();
     fs::write(owner.join(".reel"), "reel project\nshare=shared\n").unwrap();
 
-    // Its sole clip is already imported there.
+    // Its sole clip is already imported there, from before imports hashed.
     let id = fileid_of(&dcim.join("DJI_0001.MP4")).unwrap();
-    fs::write(
-        c.ledger_path(),
-        format!("{id}\tha-giang\tjaeho\tdji\tDJI_0001.MP4\t9000000\t1700000000\tx\n"),
-    )
-    .unwrap();
+    let row = format!("{id}\tha-giang\tjaeho\tdji\tDJI_0001.MP4\t9000000\t1700000000\tx");
+    fs::write(c.ledger_path(), format!("{row}\n")).unwrap();
 
     let card = scan_card(&c).expect("a card is present");
     assert_eq!(card.sessions.len(), 1);
-    assert_eq!(card.sessions[0].new_captures, 0, "already imported");
+    let s = &card.sessions[0];
+    assert_eq!(s.new_captures, 0, "already imported");
+    assert!(s.in_cloud, "owner trip is shared");
+    assert_eq!(s.unproven, 1);
+    assert!(!s.safe, "no hash proves the copy yet → not safe to clear");
+
+    // Once a hash proves its copy, as an import or a reclaim records one.
+    let proof = blake3::hash(&fs::read(dcim.join("DJI_0001.MP4")).unwrap()).to_hex();
+    fs::write(c.ledger_path(), format!("{row}\t{proof}\n")).unwrap();
     assert!(
-        card.sessions[0].safe,
-        "owner trip is shared → safe to clear the card"
+        scan_card(&c).unwrap().sessions[0].safe,
+        "owner trip is shared and the copy proven → safe to clear the card"
     );
 }
 
@@ -1466,6 +1473,52 @@ fn the_wipe_gate_catches_a_local_copy_that_changed_after_import() {
     let changed = vec![dcim.join("DJI_0001.MP4").display().to_string()];
     assert_eq!(plan.mismatched, changed, "the clip left behind is named");
     assert_eq!(plan.recopy, changed, "its card file can mend it");
+}
+
+/// The Matching stage's bar counts bytes, so its total must be what the hashing
+/// reads: a local copy per clip, and for a row with no hash its card file too.
+#[test]
+fn the_reclaims_matching_bar_ends_at_the_bytes_it_hashed() {
+    use reel_core::model::WipePhase;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let dcim = d.path().join("card/DCIM");
+    let c = cfg(&lib, &d.path().join("state"), Some(dcim.clone()));
+    seed_imported(
+        &c,
+        &dcim,
+        None,
+        "bali",
+        "dji",
+        "DJI_0001.MP4",
+        0xA1,
+        300_000,
+        1_700_000_000,
+    );
+    let card = dcim.join("DJI_0002.MP4");
+    touch(&card, 0xB2, 500_000, 1_700_000_300);
+    touch(
+        &lib.join("bali/jaeho/dji/DJI_0002.MP4"),
+        0xB2,
+        500_000,
+        1_700_000_300,
+    );
+    let mut rows = fs::read_to_string(c.ledger_path()).unwrap();
+    rows.push_str(&format!(
+        "{}\tbali\tjaeho\tdji\tDJI_0002.MP4\t500000\t1700000300\tx\n",
+        fileid_of(&card).unwrap()
+    ));
+    fs::write(c.ledger_path(), rows).unwrap();
+
+    let mut seen: Vec<(u64, u64, u64, u64)> = Vec::new();
+    reel_core::plan_reclaim(&c, None, true, |p| {
+        if matches!(p.phase, WipePhase::Match) {
+            seen.push((p.done, p.total, p.bytes_done, p.bytes_total));
+        }
+    })
+    .unwrap();
+    assert!(seen.windows(2).all(|w| w[0].2 <= w[1].2), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(2, 2, 1_300_000, 1_300_000)));
 }
 
 #[test]

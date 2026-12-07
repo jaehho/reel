@@ -434,7 +434,12 @@ pub struct Session {
     pub discarded: usize,
     /// A few frames spread across the session, for a contact strip.
     pub strip: Vec<ClipRef>,
-    /// Imported into a trip that's verified in the cloud → safe to clear the card.
+    /// Imported captures whose ledger row records no hash: no copy of theirs has
+    /// been proven to hold the card's bytes yet. A reclaim compares them.
+    pub unproven: usize,
+    /// Imported into trips whose footage is verified in the cloud.
+    pub in_cloud: bool,
+    /// In the cloud, and every capture's copy proven → safe to clear the card.
     pub safe: bool,
 }
 
@@ -681,6 +686,9 @@ pub struct RestoreResult {
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum WipePhase {
+    /// Reading each card file's content id to find its ledger row and local copy.
+    Identify,
+    /// Hashing each local copy, and a legacy row's card file, against its record.
     Match,
     Verify,
 }
@@ -695,6 +703,9 @@ pub struct WipeProgress {
     pub total: u64,
     /// The file being matched, or the trip being verified.
     pub label: String,
+    /// In the match phase, the bytes hashed so far and all it will hash; 0 otherwise.
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 
 /// What a reclaim *would* delete, once card files are matched to verified local

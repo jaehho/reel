@@ -44,17 +44,6 @@ fn valid_trip(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
 }
 
-/// Make `dir` a trip: create it and drop a `.reel` marker if absent (idempotent).
-/// Mirrors `import::ensure_project` so a move into a brand-new trip works.
-fn ensure_project(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let marker = dir.join(".reel");
-    if !marker.exists() {
-        fs::write(marker, "reel project\n")?;
-    }
-    Ok(())
-}
-
 /// Is this trip's footage recorded in the shared cloud? (Same reading as
 /// `trips::share_of`, kept local to avoid widening that module's surface.)
 fn is_shared(dir: &Path) -> bool {
@@ -385,7 +374,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
         return Err(format!("invalid trip name: {dest:?}"));
     }
     let dst_dir = cfg.lib.join(dest);
-    ensure_project(&dst_dir).map_err(|e| format!("couldn't open trip '{dest}': {e}"))?;
+    crate::trips::ensure_trip(&dst_dir).map_err(|e| format!("couldn't open trip '{dest}': {e}"))?;
 
     // ---- plan every move up front (no disk changes yet) ----
     let mut plans: Vec<Plan> = Vec::new();

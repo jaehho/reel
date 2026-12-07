@@ -151,7 +151,13 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("ffmpeg won't start: {e} (is it installed?)"))?;
 
     if output.status.success() && tmp.is_file() {
-        std::fs::rename(&tmp, out).map_err(|e| format!("couldn't save proxy: {e}"))?;
+        let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
+        let f = std::fs::File::open(&tmp).map_err(save)?;
+        crate::durable::sync_file(&f, &tmp).map_err(save)?;
+        std::fs::rename(&tmp, out).map_err(save)?;
+        if let Some(dir) = out.parent() {
+            let _ = crate::durable::sync_dir(dir);
+        }
         Ok(out.to_path_buf())
     } else {
         let _ = std::fs::remove_file(&tmp);

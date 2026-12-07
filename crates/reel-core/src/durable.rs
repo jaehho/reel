@@ -6,7 +6,7 @@
 //! ([`journal::power_cut`]).
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Make `f`'s bytes and metadata durable. `path` is where `f` was opened.
@@ -41,11 +41,32 @@ pub(crate) fn sync_dirs_up_to(dir: &Path, top: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Read/write granularity of a copy or a hash, and how often its progress ticks.
+pub(crate) const READ_CHUNK: usize = 4 * 1024 * 1024;
+
 /// BLAKE3 of a whole file.
 pub(crate) fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
     let mut h = blake3::Hasher::new();
     h.update_reader(File::open(path)?)?;
     Ok(h.finalize())
+}
+
+/// [`hash_file`], calling `read` with the bytes of each chunk as it is hashed.
+pub(crate) fn hash_file_counting(
+    path: &Path,
+    mut read: impl FnMut(u64),
+) -> io::Result<blake3::Hash> {
+    let mut f = File::open(path)?;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; READ_CHUNK];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(h.finalize());
+        }
+        h.update(&buf[..n]);
+        read(n as u64);
+    }
 }
 
 /// [`hash_file`] on a file that was just synced, reading it from the disk rather

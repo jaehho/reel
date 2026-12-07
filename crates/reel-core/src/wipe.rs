@@ -19,7 +19,7 @@
 
 use crate::cards::{card_panoramas, card_roots, RawPano};
 use crate::config::Config;
-use crate::durable::hash_file;
+use crate::durable::hash_file_counting;
 use crate::import::{copy_clip, Publish};
 use crate::ledger::{Ledger, LedgerRow};
 use crate::media::{fileid_of, is_photo, masters_under};
@@ -32,6 +32,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How often the hashing's progress is reported: a few redraws a second.
+const REDRAW_EVERY: Duration = Duration::from_millis(200);
 
 fn base_of(p: &Path) -> String {
     p.file_name()
@@ -126,6 +130,8 @@ fn verify_in_cloud(
             done: s["checks"].as_u64().unwrap_or(0),
             total: s["totalChecks"].as_u64().unwrap_or(0),
             label: trip.to_string(),
+            bytes_done: 0,
+            bytes_total: 0,
         });
     });
     let _ = fs::remove_file(&list);
@@ -154,17 +160,41 @@ enum Proof {
     Differs,
 }
 
-fn prove(row: &LedgerRow, card: &Path, local: &Path) -> Proof {
-    let Ok(here) = hash_file(local) else {
+/// `read` gets the bytes of each chunk hashed, of the local copy and then, for a
+/// row with no hash, of the card file.
+fn prove(row: &LedgerRow, card: &Path, local: &Path, mut read: impl FnMut(u64)) -> Proof {
+    let Ok(here) = hash_file_counting(local, &mut read) else {
         return Proof::Differs;
     };
     match row.proof() {
         Some(recorded) if recorded == here => Proof::Recorded,
         Some(_) => Proof::Differs,
-        None => match hash_file(card) {
+        None => match hash_file_counting(card, &mut read) {
             Ok(there) if there == here => Proof::Matched(here),
             _ => Proof::Differs,
         },
+    }
+}
+
+/// A card capture whose ledger row puts a local copy of the same size in the
+/// library, waiting to be hashed.
+struct Placed<'a> {
+    card: &'a Path,
+    size: u64,
+    fid: String,
+    row: &'a LedgerRow,
+    local: PathBuf,
+}
+
+impl Placed<'_> {
+    /// What [`prove`] reads for it: the local copy, and the card file too for a
+    /// row with no hash.
+    fn bytes_to_hash(&self) -> u64 {
+        if self.row.proof().is_some() {
+            self.size
+        } else {
+            2 * self.size
+        }
     }
 }
 
@@ -204,17 +234,41 @@ pub fn plan_reclaim(
     let mut mismatched: Vec<String> = Vec::new();
     let mut recopy: Vec<String> = Vec::new();
 
-    // Match each card capture to its local copy via the ledger. Only files we can
-    // place AND whose local copy is proven to hold their bytes are eligible; the
-    // rest stay on the card.
-    // The local path and cloud rel use the ledger's recorded `person/camera/base`.
+    // A clip whose local copy is there but not proven to hold the card's bytes
+    // stays on the card, named, and Copy again is offered where it can mend it.
+    let mut refuse = |card: &Path, local: &Path, row: &LedgerRow| {
+        crate::log::event(
+            crate::log::Level::Warn,
+            "engine",
+            "reclaim: local copy not proven to match the card",
+            Some(serde_json::json!({
+                "card": card.display().to_string(),
+                "local": local.display().to_string(),
+                "recorded": row.proof().is_some(),
+            })),
+        );
+        mismatched.push(card.display().to_string());
+        if recopyable(&ledger, row) {
+            recopy.push(card.display().to_string());
+        }
+    };
+
+    // Match each card capture to its local copy via the ledger, first by content
+    // id, which reads a little of each card file, so that the hashing after it,
+    // which reads whole files, knows how many bytes it has ahead. Only files we
+    // can place AND whose local copy is proven to hold their bytes are eligible;
+    // the rest stay on the card. The local path and cloud rel use the ledger's
+    // recorded `person/camera/base`.
     let total = files.len() as u64;
+    let mut placed: Vec<Placed> = Vec::new();
     for (i, (_, path)) in files.iter().enumerate() {
         on(WipeProgress {
-            phase: WipePhase::Match,
+            phase: WipePhase::Identify,
             done: i as u64,
             total,
             label: base_of(path),
+            bytes_done: 0,
+            bytes_total: 0,
         });
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let Ok(fid) = fileid_of(path) else {
@@ -225,47 +279,80 @@ pub fn plan_reclaim(
             not_imported += 1;
             continue;
         };
-        let localf = local_copy(cfg, row);
-        let Ok(local_size) = fs::metadata(&localf).map(|m| m.len()) else {
+        let local = local_copy(cfg, row);
+        let Ok(local_size) = fs::metadata(&local).map(|m| m.len()) else {
             missing_locally += 1;
             continue;
         };
-        let proof = if local_size == size {
-            prove(row, path, &localf)
-        } else {
-            Proof::Differs
+        if local_size != size {
+            refuse(path, &local, row);
+            continue;
+        }
+        placed.push(Placed {
+            card: path,
+            size,
+            fid,
+            row,
+            local,
+        });
+    }
+
+    let count = placed.len() as u64;
+    let bytes_total: u64 = placed.iter().map(Placed::bytes_to_hash).sum();
+    let mut bytes_done = 0u64;
+    // Hashing reads a chunk in a few milliseconds from a fast disk; a report per
+    // chunk would redraw the bar hundreds of times a second.
+    let mut shown: Option<Instant> = None;
+    for (i, p) in placed.iter().enumerate() {
+        let label = base_of(p.card);
+        let start = bytes_done;
+        let mut tick = |read: u64| {
+            bytes_done += read;
+            if read > 0 && shown.is_some_and(|t| t.elapsed() < REDRAW_EVERY) {
+                return;
+            }
+            shown = Some(Instant::now());
+            on(WipeProgress {
+                phase: WipePhase::Match,
+                done: i as u64,
+                total: count,
+                label: label.clone(),
+                bytes_done,
+                bytes_total,
+            });
         };
+        tick(0);
+        let proof = prove(p.row, p.card, &p.local, &mut tick);
+        // A read that failed partway left the rest of this file unread.
+        bytes_done = start + p.bytes_to_hash();
         match proof {
             Proof::Recorded => {}
-            Proof::Matched(h) => matched.push((fid.clone(), h)),
+            Proof::Matched(h) => matched.push((p.fid.clone(), h)),
             Proof::Differs => {
-                crate::log::event(
-                    crate::log::Level::Warn,
-                    "engine",
-                    "reclaim: local copy not proven to match the card",
-                    Some(serde_json::json!({
-                        "card": path.display().to_string(),
-                        "local": localf.display().to_string(),
-                        "recorded": row.proof().is_some(),
-                    })),
-                );
-                mismatched.push(path.display().to_string());
-                if recopyable(&ledger, row) {
-                    recopy.push(path.display().to_string());
-                }
+                refuse(p.card, &p.local, p.row);
                 continue;
             }
         }
-        let Some(local_stamp) = stamp(&localf) else {
+        let Some(local_stamp) = stamp(&p.local) else {
             missing_locally += 1;
             continue;
         };
-        memo.push_str(&format!("{}\t{fid}\t{local_stamp}\n", path.display()));
-        ok.push((path.clone(), size));
+        memo.push_str(&format!("{}\t{}\t{local_stamp}\n", p.card.display(), p.fid));
+        ok.push((p.card.to_path_buf(), p.size));
         cloud_rels
-            .entry(row.trip.clone())
+            .entry(p.row.trip.clone())
             .or_default()
-            .push(format!("{}/{}/{}", row.person, row.camera, row.base));
+            .push(format!("{}/{}/{}", p.row.person, p.row.camera, p.row.base));
+    }
+    if let Some(last) = placed.last() {
+        on(WipeProgress {
+            phase: WipePhase::Match,
+            done: count,
+            total: count,
+            label: base_of(last.card),
+            bytes_done,
+            bytes_total,
+        });
     }
 
     if !matched.is_empty() {

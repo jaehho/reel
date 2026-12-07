@@ -30,23 +30,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
-/// Read/write granularity, and how often progress ticks.
-const COPY_CHUNK: usize = 4 * 1024 * 1024;
-
 /// A trip name comes from the UI; keep it a single path segment so it can't climb
 /// out of the library root.
 fn valid_trip(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
-}
-
-/// Make `dir` a trip: create it and drop a `.reel` marker if absent (idempotent).
-fn ensure_project(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let marker = dir.join(".reel");
-    if !marker.exists() {
-        fs::write(marker, "reel project\n")?;
-    }
-    Ok(())
 }
 
 fn now_epoch() -> i64 {
@@ -249,7 +236,7 @@ pub(crate) fn copy_clip(
     {
         let mut r = File::open(src)?;
         let w = tmp.as_file_mut();
-        let mut buf = vec![0u8; COPY_CHUNK];
+        let mut buf = vec![0u8; durable::READ_CHUNK];
         let mut done = 0u64;
         loop {
             let n = r.read(&mut buf)?;
@@ -331,7 +318,7 @@ pub fn import_window(
         return Err("no card inserted".into());
     }
     let dir = cfg.lib.join(trip);
-    ensure_project(&dir).map_err(|e| format!("couldn't create trip '{trip}': {e}"))?;
+    crate::trips::ensure_trip(&dir).map_err(|e| format!("couldn't create trip '{trip}': {e}"))?;
 
     let mut ledger = Ledger::load(&cfg.ledger_path());
     let tombs = Tombstones::load(&cfg.tombstones_path());
@@ -597,11 +584,39 @@ mod tests {
         }
     }
 
+    /// A trip is listed by its `.reel` marker, and its marks are the owner's
+    /// work: both outlive a power cut right after they were written.
+    #[test]
+    fn a_power_cut_keeps_a_new_trips_marker_and_its_marks() {
+        let (_d, cfg, _card) = card_with_one_clip();
+        journal::reset();
+        import_window(&cfg, "bali", AT, AT, |_| {}).unwrap();
+        let trip = cfg.lib.join("bali");
+        let marks = vec![crate::model::Mark {
+            master: trip.join("jaeho/dji/DJI_0001.MP4").display().to_string(),
+            start: 1.0,
+            end: 2.5,
+            label: "jump".into(),
+        }];
+        crate::review::write_marks(&trip, &marks).unwrap();
+        let written = fs::read_to_string(trip.join("marks.tsv")).unwrap();
+        journal::power_cut(&cfg.lib);
+
+        assert_eq!(
+            fs::read_to_string(trip.join(".reel")).unwrap(),
+            "reel project\n"
+        );
+        assert_eq!(fs::read_to_string(trip.join("marks.tsv")).unwrap(), written);
+    }
+
     #[test]
     fn a_power_cut_between_copy_and_fsync_records_nothing() {
         let (_d, cfg, card) = card_with_one_clip();
         journal::reset();
-        journal::crash_at_first_sync_under(&cfg.lib);
+        // Under the owner's folder, past the trip's marker, which is synced first.
+        let mine = cfg.lib.join("bali/jaeho");
+        fs::create_dir_all(&mine).unwrap();
+        journal::crash_at_first_sync_under(&mine);
         let cut = import_window(&cfg, "bali", AT, AT, |_| {});
         journal::power_cut(&cfg.lib);
 
