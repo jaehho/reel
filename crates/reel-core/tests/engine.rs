@@ -7780,4 +7780,19 @@ fn a_proxy_older_than_its_master_is_made_again() {
     assert_eq!(built, proxy);
     assert_eq!(fs::read(&proxy).unwrap()[..2], [0xFF, 0xD8], "made again");
     assert!(reel_core::review_playlist(&c, "trip").unwrap().clips[0].proxied);
+
+    let video = trip.join("jaeho/dji/DJI_0002.MP4");
+    fs::create_dir_all(video.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=160x120:rate=15:duration=1")
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let proxy = reel_core::media::proxy_path(&video, &trip);
+    touch(&proxy, 0x44, 9000, FIRST);
+    reel_core::ensure_proxy(&c, "trip", &video).expect("a video proxy");
+    assert_eq!(&fs::read(&proxy).unwrap()[4..8], b"ftyp", "made again");
 }
