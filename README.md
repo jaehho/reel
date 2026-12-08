@@ -83,7 +83,11 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   clip ends, so a run of photos plays as a slideshow; `space` or a click pauses
   and resumes it, and zooming in pauses it. A HEIC, HEIF or DNG photo, which
   WebKitGTK can't decode, is shown through a JPEG ffmpeg makes the first time it
-  comes up, kept with the trip's video proxies.
+  comes up, kept with the trip's video proxies. A proxy older than its master is
+  made again, as after an edit saved over the master, and **Copy again** drops
+  the one made from the copy it mends. A file copied over a master with an older
+  file time kept (`cp -p`, `rsync -a`) still shows the old proxy until you delete
+  it from the trip's `.proxies/` folder.
 - [x] **2 — Cut**: marked ranges → `clips/`, lossless (one ffmpeg stream-copy per
   mark, `-ss/-to` before `-i`, primary v+a only), with live per-clip progress on
   the trip card. Re-runnable: `clips/` is brought in line with the marks as they

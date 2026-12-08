@@ -22,7 +22,7 @@ use crate::config::Config;
 use crate::durable::hash_file_counting;
 use crate::import::{copy_clip, Publish};
 use crate::ledger::{Ledger, LedgerRow};
-use crate::media::{fileid_of, is_photo, masters_under};
+use crate::media::{fileid_of, is_photo, masters_under, proxy_path};
 use crate::model::{
     ImportProgress, ReclaimPlan, ReclaimResult, RecopyResult, WipePhase, WipeProgress,
 };
@@ -444,7 +444,7 @@ pub fn recopy_from_card(
     }
     let ledger = Ledger::load(&cfg.ledger_path());
     let mut left: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, blake3::Hash, u64)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, PathBuf, blake3::Hash, u64)> = Vec::new();
     for f in files {
         let card = PathBuf::from(f);
         let row = fileid_of(&card).ok().and_then(|id| ledger.row_of(&id));
@@ -454,7 +454,13 @@ pub fn recopy_from_card(
                 if roots.iter().any(|r| under(&card, r)) && recopyable(&ledger, row) =>
             {
                 let bytes = fs::metadata(&card).map(|m| m.len()).unwrap_or(0);
-                jobs.push((card, local_copy(cfg, row), proof, bytes));
+                jobs.push((
+                    card,
+                    local_copy(cfg, row),
+                    cfg.lib.join(&row.trip),
+                    proof,
+                    bytes,
+                ));
             }
             _ => left.push(format!(
                 "{}: not a clip reel can copy again",
@@ -463,11 +469,11 @@ pub fn recopy_from_card(
         }
     }
 
-    let total: u64 = jobs.iter().map(|j| j.3).sum();
+    let total: u64 = jobs.iter().map(|j| j.4).sum();
     let count = jobs.len();
     let mut copied = 0usize;
     let mut bytes = 0u64;
-    for (i, (card, local, proof, size)) in jobs.iter().enumerate() {
+    for (i, (card, local, trip, proof, size)) in jobs.iter().enumerate() {
         let file = base_of(card);
         let res = copy_clip(
             card,
@@ -490,6 +496,9 @@ pub fn recopy_from_card(
         );
         match res {
             Ok(_) => {
+                // Made from the copy just mended, and the mend keeps the clip's
+                // time, so only removing it gets a new one made (#79).
+                let _ = fs::remove_file(proxy_path(local, trip));
                 copied += 1;
                 bytes += size;
             }

@@ -10,7 +10,8 @@
 use crate::config::Config;
 use crate::ledger::Ledger;
 use crate::media::{
-    captured_at, is_photo, masters_in, native_proxy_of, proxy_ext, proxy_path, quick_fileid,
+    captured_at, is_photo, masters_in, native_proxy_of, proxy_ext, proxy_is_current, proxy_path,
+    quick_fileid,
 };
 use crate::model::{Mark, Playlist, ReviewClip};
 use std::collections::HashMap;
@@ -136,7 +137,7 @@ pub fn review_playlist(cfg: &Config, trip: &str) -> Result<Playlist, String> {
             // master. `has_proxy` tells the UI a cheap source to build from is on
             // hand, so the build is a 720p re-encode rather than a 4K HEVC one.
             let cached = proxy_path(m, &dir);
-            let proxied = cached.is_file();
+            let proxied = proxy_is_current(&cached, m);
             let play = if proxied { &cached } else { m };
             let bytes = std::fs::metadata(m).map(|x| x.len()).unwrap_or(0);
             // Ledger id (content-addressed, shares posters with the card copy)
