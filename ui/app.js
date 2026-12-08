@@ -1016,9 +1016,6 @@ function dequeueShare(name) {
 async function drainShareQueue() {
   if (shareDraining) return;
   shareDraining = true;
-  // A fresh drain is its own user action (#56): clear any stop a previous job
-  // left armed. A Stop during the drain winds it down between trips.
-  invoke("job_reset").catch(() => {});
   try {
     while (shareQueue.length) {
       const name = shareQueue.shift();
@@ -6185,7 +6182,7 @@ $("#syncall-cancel").addEventListener("click", () => {
   $("#sync-all").disabled = false;
 });
 $("#syncall-stop").addEventListener("click", () => {
-  // The shared stop token (#56): the job in flight notices at its next file
+  // Stops the sweep in flight (#56, #91): it notices at its next file
   // boundary and unwinds with a "Stopped after N of M" tally.
   invoke("job_stop").catch((e) => toast(String(e), { kind: "error" }));
   $("#syncall-stop").disabled = true;

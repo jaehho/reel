@@ -1,7 +1,7 @@
-//! The shared stop token (#56) is one flag for the whole process, and the tests in
-//! one file run in parallel threads of one process. Arming it beside the engine
-//! tests made any of their rclone calls that started meanwhile return as stopped,
-//! so the one test that arms it has this file, and so a process, to itself.
+//! A stop (#56) reaches every job with a Stop button running in the process,
+//! and the tests in one file run in parallel threads of one process: a stop
+//! beside the engine tests would end any sweep of theirs running meanwhile, so
+//! the one test that stops jobs has this file, and so a process, to itself.
 
 use reel_core::config::Config;
 use std::fs::{self, File};
@@ -15,8 +15,8 @@ fn have_rclone() -> bool {
         .unwrap_or(false)
 }
 
-/// Armed before a job, nothing moves, the partial result reports zero, and a
-/// push never claims a trip shared without proof.
+/// A stopped Sync moves nothing, reports zero, and never claims a trip shared
+/// without proof; a stop ends only the jobs running when it comes (#91).
 #[test]
 fn an_armed_stop_keeps_a_push_from_claiming_anything() {
     if !have_rclone() {
@@ -50,9 +50,11 @@ fn an_armed_stop_keeps_a_push_from_claiming_anything() {
         media_user: "jaeho".into(),
     };
 
+    // Its Share, as a sweep runs it, inside the sweep's job.
+    let job = reel_core::Job::start();
     reel_core::request_stop();
     let res = reel_core::push_trip(&c, "bali", |_| {}).expect("a stop is not an error");
-    reel_core::reset_stop();
+    drop(job);
     assert_eq!(res.files, 0, "nothing landed before the stop");
     assert_eq!(res.uploaded, 0);
     assert_ne!(
@@ -61,7 +63,7 @@ fn an_armed_stop_keeps_a_push_from_claiming_anything() {
         "a stopped push never marks the trip shared"
     );
 
-    // The next run starts clean — the stop is one user action's worth.
+    // The stop ended with its job: the next Share runs.
     let res = reel_core::push_trip(&c, "bali", |_| {}).expect("re-push ok");
     assert_eq!(res.files, 1);
     assert_eq!(res.uploaded, 2_000_000);
@@ -74,23 +76,39 @@ fn an_armed_stop_keeps_a_push_from_claiming_anything() {
         push_deletions: true,
         restore_cloud: true,
     };
+    let job = reel_core::Job::start();
     reel_core::request_stop();
     let pushed = reel_core::push_trip(&c, "bali", |_| {}).expect("a stopped Share");
     assert!(pushed.stopped);
     let synced = reel_core::reconcile(&c, "bali", every_leg, |_| {}).expect("a stopped Sync");
     assert!(synced.stopped);
     reel_core::plan_all(&c, |_| {}).expect("a stopped plan");
+    drop(job);
 
-    // A job with no Stop button of its own runs to its end with a stop armed.
-    let renamed = reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
-    assert!(
-        renamed.cloud_synced,
-        "a stop armed elsewhere doesn't cut a rename short"
-    );
+    // A plan cancelled (its Cancel stops it) while it checks the cloud on another
+    // thread. Then work with no Stop of its own, here or begun later, runs to its
+    // end: an Archive's check of the cloud read the stop left armed and refused.
+    let (started, stop_sent) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    std::thread::scope(|s| {
+        let plan = s.spawn(|| {
+            let _plan = reel_core::Job::start();
+            started.wait();
+            stop_sent.wait();
+            reel_core::stopped()
+        });
+        started.wait();
+        reel_core::request_stop();
+        let renamed = reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+        assert!(renamed.cloud_synced, "a rename meanwhile isn't cut short");
+        stop_sent.wait();
+        assert!(plan.join().unwrap(), "the plan was stopped");
+    });
     let cloud = d.path().join("cloud");
     assert!(cloud.join("sumatra/jaeho/dji/DJI_0001.MP4").is_file());
+    let swept = reel_core::reconcile_all(&c, |_| {}).expect("a sweep begun later");
+    assert!(!swept.stopped, "runs to its end");
+    reel_core::commit_archive(&c, "sumatra", |_| {}).expect("an Archive begun later");
     let deleted = reel_core::delete_trip(&c, "sumatra").expect("delete");
-    reel_core::reset_stop();
-    assert!(deleted.cloud_ok, "nor a delete");
+    assert!(deleted.cloud_ok, "and a delete");
     assert!(!cloud.join("sumatra/jaeho").exists());
 }

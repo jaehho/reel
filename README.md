@@ -159,8 +159,10 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   is working on that trip and says which; try again once it finishes. A quick
   cloud call (a move, a delete, a listing) gives up within about a minute when the
   server stops answering (15 s to connect, 30 s without data, two tries; rclone's
-  own defaults allow about 50 minutes), and inside Sync or Share **Stop**
-  ends one at once. A queued op whose change is already in the cloud, as when a
+  own defaults allow about 50 minutes), and the Sync dialog's **Stop** ends one
+  at once. Stop ends only the Sync sweep or plan running when it is pressed: a
+  Share, Cut, Archive or card reclaim running beside it, or begun later, runs
+  to its end. A queued op whose change is already in the cloud, as when a
   call was cut off after the server acted, leaves the queue on the next Sync, and
   a replay that gets no answer leaves the rest of the queue for the next one.
   **A trip's cloud folder holding none of your footage though this computer last

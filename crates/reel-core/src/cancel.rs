@@ -1,91 +1,115 @@
-//! A stop token for the long jobs — sync, share, cut (#56).
+//! Stop for the jobs with a Stop button: the Sync sweep and its plan (#56).
 //!
-//! Checked at file boundaries and between trips, never mid-transfer: a stop
-//! lets the file in flight finish (a running rclone gets SIGINT, which is
-//! exactly "after the current file") and then unwinds with whatever landed.
-//! One token for every job, so the Stop in the sync panel is the same switch
-//! the share queue and cut respect.
+//! Each such job runs under a token of its own, held by its thread from
+//! [`Job::start`] until the job ends. Stop ends the jobs running when it is
+//! pressed, and nothing else (#91): a job that starts later begins unstopped,
+//! and work with no Stop button (a Share drain, Cut, Archive, the card
+//! reclaim) holds no token, so no stop reaches it. A stop is noticed at file
+//! boundaries and between trips (a running rclone transfer gets SIGINT, which
+//! finishes the file in flight) and at once in a single cloud call (#89).
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
-static STOP: AtomicBool = AtomicBool::new(false);
-
-/// Arm the stop. Jobs notice at their next file boundary.
-pub fn request_stop() {
-    STOP.store(true, Ordering::SeqCst);
-}
-
-/// True while a stop is armed.
-pub fn stopped() -> bool {
-    STOP.load(Ordering::SeqCst)
-}
-
-/// Disarm. The entry point of each *user action* calls this — a sweep, a cut,
-/// a share drain — so one run's Stop can never cancel the next run. Jobs that
-/// run inside another job (a per-trip reconcile inside the sweep) must not.
-pub fn reset_stop() {
-    STOP.store(false, Ordering::SeqCst);
-}
+/// The tokens of the jobs running now, for [`request_stop`] to reach.
+static RUNNING: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
 
 thread_local! {
-    static STOPPABLE: Cell<bool> = const { Cell::new(false) };
+    static CURRENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
-/// Marks the current thread, until dropped, as running a job with a Stop button
-/// (a sync, a share, a pull): only there does a stop end a cloud call mid-request
-/// (#89). The token is shared, so a rename, a delete or a move, which have no
-/// Stop of their own, must not be cut short by one left armed for another job.
-pub struct Stoppable(bool);
+/// The current thread's part in a job with a Stop button, until dropped.
+pub struct Job {
+    outer: Option<Arc<AtomicBool>>,
+}
 
-impl Stoppable {
-    pub fn enter() -> Self {
-        Stoppable(STOPPABLE.replace(true))
+impl Job {
+    /// Run this thread's work as a job Stop can end, until the returned value is
+    /// dropped. Inside another job (a trip's sync inside the sweep) it is part
+    /// of that job and shares its token.
+    pub fn start() -> Job {
+        let outer = CURRENT.with(|c| c.borrow().clone());
+        let token = outer.clone().unwrap_or_else(|| {
+            let token = Arc::new(AtomicBool::new(false));
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            running.retain(|t| t.strong_count() > 0);
+            running.push(Arc::downgrade(&token));
+            token
+        });
+        CURRENT.with(|c| *c.borrow_mut() = Some(token));
+        Job { outer }
     }
 }
 
-impl Drop for Stoppable {
+impl Drop for Job {
     fn drop(&mut self) {
-        STOPPABLE.set(self.0);
+        CURRENT.with(|c| *c.borrow_mut() = self.outer.take());
     }
 }
 
-/// Whether a stop applies to the job running on this thread.
-pub(crate) fn stops_here() -> bool {
-    STOPPABLE.get() && stopped()
+/// Stop every job running now.
+pub fn request_stop() {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    for token in running.iter().filter_map(Weak::upgrade) {
+        token.store(true, Ordering::SeqCst);
+    }
 }
 
-/// Held by each unit test that arms or clears the shared token, so two of them
-/// running at once can't flip it under each other.
+/// Whether the job this thread is part of was stopped; never outside a job.
+pub fn stopped() -> bool {
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|t| t.load(Ordering::SeqCst))
+    })
+}
+
+/// Held by each unit test that stops jobs, since a stop reaches every job
+/// running in the process, other tests' included.
 #[cfg(test)]
-pub(crate) static TOKEN_IN_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static STOPS_IN_TEST: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_token_arms_and_clears() {
-        let _token = TOKEN_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        reset_stop();
-        assert!(!stopped());
-        request_stop();
-        assert!(stopped());
-        reset_stop();
-        assert!(!stopped());
+    fn a_stop_ends_the_jobs_running_and_no_later_one() {
+        let _stops = STOPS_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!stopped(), "outside a job");
+        {
+            let _job = Job::start();
+            assert!(!stopped());
+            request_stop();
+            assert!(stopped());
+            {
+                let _inner = Job::start();
+                assert!(stopped(), "a job inside a stopped one is stopped");
+            }
+            assert!(stopped(), "and the outer one stays so");
+        }
+        assert!(!stopped(), "outside a job again");
+        let _later = Job::start();
+        assert!(!stopped(), "a job started after the stop runs");
     }
 
     #[test]
-    fn a_stoppable_scope_restores_the_one_it_nests_in() {
-        assert!(!STOPPABLE.get());
-        {
-            let _outer = Stoppable::enter();
-            {
-                let _inner = Stoppable::enter();
-                assert!(STOPPABLE.get());
-            }
-            assert!(STOPPABLE.get(), "the outer job can still be stopped");
-        }
-        assert!(!STOPPABLE.get());
+    fn a_stop_reaches_a_job_on_another_thread_but_not_work_outside_one() {
+        let _stops = STOPS_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (started, stop_sent) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            let job = s.spawn(|| {
+                let _job = Job::start();
+                started.wait();
+                stop_sent.wait();
+                stopped()
+            });
+            started.wait();
+            request_stop();
+            assert!(!stopped(), "this thread runs no job");
+            stop_sent.wait();
+            assert!(job.join().unwrap(), "the job was stopped");
+        });
     }
 }

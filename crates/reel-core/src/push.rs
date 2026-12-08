@@ -231,7 +231,6 @@ pub fn push_trip(
         return Err(format!("invalid trip name: {trip:?}"));
     }
     let _claim = crate::busy::share(cfg, &[trip], "Share")?;
-    let _stoppable = crate::cancel::Stoppable::enter();
     let dir = cfg.lib.join(trip);
     if !dir.join(".reel").is_file() {
         return Err(format!("no such trip: {trip}"));

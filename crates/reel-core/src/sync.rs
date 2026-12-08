@@ -809,7 +809,7 @@ pub(crate) enum TripFolderMove {
 /// timeouts. A landed Move takes its baseline row along, as one made online
 /// does, so its source trip doesn't still expect the clip there.
 fn replay(cfg: &Config, op: &PendingOp) -> Result<bool, String> {
-    let landed = replay_call(cfg, op) || (!crate::cancel::stops_here() && already_landed(cfg, op)?);
+    let landed = replay_call(cfg, op) || (!crate::cancel::stopped() && already_landed(cfg, op)?);
     if landed {
         if let PendingOp::Move { from, to, rel, .. } = op {
             let dest = op.dest_rel().unwrap_or(rel).to_string();
@@ -884,7 +884,6 @@ pub fn reconcile(
         return Err(format!("invalid trip name: {trip:?}"));
     }
     let _claim = crate::busy::share(cfg, &[trip], "Sync")?;
-    let _stoppable = crate::cancel::Stoppable::enter();
     // A trip deleted or renamed after a sweep listed it: a Pull would make it again.
     if !cfg.has_trip(trip) {
         return Err(format!("no such trip: {trip}"));
@@ -1063,8 +1062,7 @@ pub fn reconcile(
 /// trip you deleted offline, whose local dir is gone so no per-trip reconcile would
 /// reach it.
 pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<SyncResult, String> {
-    crate::cancel::reset_stop(); // the sweep is one user action (#56)
-    let _stoppable = crate::cancel::Stoppable::enter();
+    let _job = crate::cancel::Job::start();
     match rclone::remote_ok(&cfg.remote).and_then(|()| require_cloud_root(cfg)) {
         Err(_) if crate::cancel::stopped() => {
             return Ok(SyncResult {
@@ -1190,7 +1188,7 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
 /// `Check` progress so the plan dialog can show where it is. The Go button then
 /// runs the sweep, which re-checks and transfers what is still owed.
 pub fn plan_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<SyncPlan, String> {
-    let _stoppable = crate::cancel::Stoppable::enter();
+    let _job = crate::cancel::Job::start();
     let mut plan = SyncPlan {
         replay: Pending::load(&cfg.pending_path()).rows.len(),
         ..Default::default()

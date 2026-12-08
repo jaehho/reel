@@ -42,7 +42,7 @@ pub mod trips;
 pub mod wipe;
 
 pub use archive::{commit_archive, plan_archive};
-pub use cancel::{request_stop, reset_stop, stopped};
+pub use cancel::{request_stop, stopped, Job};
 pub use cards::{scan_card, session_window};
 pub use config::Config;
 pub use cut::cut_trip;

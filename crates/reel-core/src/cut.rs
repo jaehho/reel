@@ -277,7 +277,6 @@ pub fn cut_trip(
     if marks.is_empty() {
         return Err(format!("no marks to cut in '{trip}' — review it first"));
     }
-    crate::cancel::reset_stop(); // a cut is its own user action (#56)
     let clips = dir.join("clips");
     std::fs::create_dir_all(&clips).map_err(|e| format!("couldn't make clips/: {e}"))?;
 
