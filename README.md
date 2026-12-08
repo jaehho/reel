@@ -63,7 +63,7 @@ A Cargo workspace (same shape as `hypr-tools`):
 
 The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
 `REEL_USER`, `REEL_SESSION_GAP`, `DJI_SD`/`GOPRO_SD`); see
-`crates/reel-core/src/config.rs`.
+`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. When it isn't there at all but a trip's baseline says this computer shared footage to it, Sync and Share stop and say so rather than read the cloud as empty, which would forget every freed clip's cloud copy; before a trip's first Share a missing folder is just a new cloud, and Share makes it.
 
 ## Roadmap
 

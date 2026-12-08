@@ -263,6 +263,24 @@ fn is_migrating(pending: &Pending, trip: &str) -> bool {
     })
 }
 
+/// Refuse to read or write a trip's cloud when this computer has shared footage
+/// of it but the cloud folder that should hold every trip isn't there at all:
+/// `REEL_REMOTE` names the wrong place. Read as an empty cloud, a sync forgets every freed clip's cloud copy
+/// and Share uploads the rest into a new folder; a later sync against the right
+/// folder then offers those copies, the only ones, as leftovers to delete.
+pub(crate) fn require_cloud_root(cfg: &Config, trip: &str) -> Result<(), String> {
+    let shared_before = !FileSet::load(&cfg.base_path(trip)).files.is_empty();
+    if !shared_before || rclone::folder_exists(cfg.remote.trim_end_matches('/'))? {
+        return Ok(());
+    }
+    Err(format!(
+        "The cloud folder {} isn't there, though this computer shared {trip} to it, so reel \
+         changed nothing. Set REEL_REMOTE to the folder that holds your trips, then start \
+         reel again.",
+        cfg.remote
+    ))
+}
+
 /// Compute a trip's sync status. `refresh` fetches the cloud live (and rewrites
 /// the cache + persists any baseline backfills); otherwise the cached listing is
 /// used, or tier-1 only (push/deletions unknown) if the cloud was never fetched.
@@ -298,6 +316,9 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
             let cache = cfg.cloud_cache_path(trip);
             let listing = listing_guard(&[&cache]);
             let fetched = cloud_set(cfg, trip)?;
+            if fetched.files.is_empty() {
+                require_cloud_root(cfg, trip)?;
+            }
             let now = now_epoch();
             // Not while migrating: the listing is empty because the footage is
             // still under the old name, and caching that would outlive the rename.

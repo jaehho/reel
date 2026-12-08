@@ -90,6 +90,28 @@ pub fn lsjson(path: &str) -> Result<Vec<Value>, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("couldn't read cloud listing: {e}"))
 }
 
+/// Whether the cloud folder `path` is there: false only when rclone says it
+/// isn't, an error when rclone couldn't find out.
+pub fn folder_exists(path: &str) -> Result<bool, String> {
+    let out = Command::new("rclone")
+        .args(["lsjson", "--stat", path])
+        .output()
+        .map_err(|e| format!("couldn't run rclone: {e}"))?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    if out.status.code() == Some(EXIT_DIR_NOT_FOUND) {
+        return Ok(false);
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let why = why.lines().last().unwrap_or("").trim();
+    Err(format!(
+        "couldn't look for the cloud folder {path}{}{}",
+        if why.is_empty() { "" } else { " — " },
+        why
+    ))
+}
+
 /// The content id (`media::fileid_of`'s) of the cloud file at `path`, from two
 /// ranged reads of at most 4 MiB each, never the whole file. `None` when it can't
 /// be listed or read.

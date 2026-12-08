@@ -8344,3 +8344,56 @@ fn delete_records_the_ledger_and_tombstones_before_it_waits_on_a_listing() {
     );
     assert!(!cache.exists());
 }
+
+/// A cloud root that isn't there at all is `REEL_REMOTE` naming the wrong place,
+/// not a cloud that lost every clip: read as empty, a sync forgot the cloud copy
+/// of every freed clip and Share uploaded into a new folder.
+#[test]
+fn a_missing_cloud_root_is_refused_once_the_trip_was_shared() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (_lib, _cloud, mut c, trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    let mut b = reel_core::store::FileSet::load(&c.base_path("bali"));
+    b.insert("jaeho/gopro/GX010001.MP4", 3_000_000); // freed here, only in the cloud
+    b.save(&c.base_path("bali")).unwrap();
+    reel_core::sync_status(&c, "bali", true).expect("list the right cloud");
+    let base_before = fs::read(c.base_path("bali")).unwrap();
+    let cache_before = fs::read(c.cloud_cache_path("bali")).unwrap();
+
+    let wrong = d.path().join("Reels");
+    c.remote = wrong.display().to_string();
+    let err = reel_core::sync_status(&c, "bali", true).expect_err("a missing root");
+    assert!(err.contains("isn't there"), "{err}");
+    let every_leg = reel_core::SyncActions {
+        push: true,
+        pull: true,
+        push_deletions: true,
+        restore_cloud: true,
+    };
+    assert!(reel_core::reconcile(&c, "bali", every_leg, |_| {}).is_err(), "Sync refuses too");
+    touch(&trip.join("jaeho/dji/DJI_0002.MP4"), 2, 1_000_000, 1_700_000_100);
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err(), "and Share");
+
+    assert!(!wrong.exists(), "nothing was uploaded into a new folder");
+    assert_eq!(fs::read(c.base_path("bali")).unwrap(), base_before, "the baseline keeps the freed clip");
+    assert_eq!(fs::read(c.cloud_cache_path("bali")).unwrap(), cache_before, "the cached listing stands");
+}
+
+/// Before a trip's first Share its cloud root may well not exist yet: that's a
+/// new cloud, and the first Share makes it.
+#[test]
+fn a_missing_cloud_root_is_a_new_cloud_before_the_first_share() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (_lib, cloud, c, _trip) = sync_env(d.path());
+    assert!(!cloud.exists());
+    let s = reel_core::sync_status(&c, "bali", true).expect("an empty cloud");
+    assert_eq!(s.to_push.len(), 1);
+    reel_core::push_trip(&c, "bali", |_| {}).expect("the first share makes the root");
+    assert!(cloud.join("bali/jaeho/dji/DJI_0001.MP4").is_file());
+}
