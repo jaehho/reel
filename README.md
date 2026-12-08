@@ -82,12 +82,16 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   seconds, with a bar along its foot, then the player moves on as it does when a
   clip ends, so a run of photos plays as a slideshow; `space` or a click pauses
   and resumes it, and zooming in pauses it. A HEIC, HEIF or DNG photo, which
-  WebKitGTK can't decode, is shown through a JPEG ffmpeg makes the first time it
-  comes up, kept with the trip's video proxies. A proxy older than its master is
-  made again, as after an edit saved over the master, and **Copy again** drops
-  the one made from the copy it mends. A file copied over a master with an older
-  file time kept (`cp -p`, `rsync -a`) still shows the old proxy until you delete
-  it from the trip's `.proxies/` folder.
+  WebKitGTK can't decode, is shown through a JPEG made the first time it comes
+  up and kept with the trip's video proxies. For a DNG that is the preview the
+  camera embedded in it (LibRaw's `simple_dcraw -e`), the camera's own colours:
+  ffmpeg can't read a DJI drone's tiled DNG and renders others dark. A DJI
+  drone's preview is 960×720, so zooming in on one shows no more detail. A HEIC,
+  a HEIF, or a DNG with no preview goes through ffmpeg. A proxy older than its
+  master is made again, as after an edit saved over the master, and **Copy
+  again** drops the one made from the copy it mends. A file copied over a master
+  with an older file time kept (`cp -p`, `rsync -a`) still shows the old proxy
+  until you delete it from the trip's `.proxies/` folder.
 - [x] **2 — Cut**: marked ranges → `clips/`, lossless (one ffmpeg stream-copy per
   mark, `-ss/-to` before `-i`, primary v+a only), with live per-clip progress on
   the trip card. Re-runnable: `clips/` is brought in line with the marks as they
