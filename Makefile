@@ -20,8 +20,9 @@ dev: ## a reel cut off from the real one, its window in a browser (scripts/dev u
 dev-down: ## stop the dev reel
 	scripts/dev down
 
-test: test-live ## engine + UI-logic tests — headless, fast, no GUI deps
+test: test-live ## engine, app and UI-logic tests — headless and fast
 	cargo test -p reel-core
+	cargo test -p reel-tauri --bin reel
 	node tests/zone.test.mjs
 
 test-live: ## the install launcher never runs a failed build
