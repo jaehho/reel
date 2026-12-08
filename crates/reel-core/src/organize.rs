@@ -701,14 +701,14 @@ fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str, sizes: &HashMap<
             sizes.get(&p.new_rel).copied().unwrap_or(0),
         ));
     }
-    let _ = FileSet::update(&cfg.base_path(dest), |b| {
+    let _ = crate::sync::update_baseline(cfg, dest, |b| {
         for (rel, size) in &adds {
             b.insert(rel, *size);
         }
     });
     note_in_cloud_cache(&cfg.cloud_cache_path(dest), &adds);
     for (trip, rels) in removes {
-        let _ = FileSet::update(&cfg.base_path(&trip), |b| {
+        let _ = crate::sync::update_baseline(cfg, &trip, |b| {
             for rel in &rels {
                 b.remove(rel);
             }
@@ -771,8 +771,12 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
         n_marks = marks.len();
     });
 
-    // baseline + cloud cache ride along as file renames (rows are trip-local).
-    let _ = fs::rename(cfg.base_path(old), cfg.base_path(new));
+    // baseline + cloud cache ride along as file renames (rows are trip-local),
+    // each under the lock its edits take, after the folder (`update_baseline`).
+    {
+        let _state = crate::store::state_guard();
+        let _ = fs::rename(cfg.base_path(old), cfg.base_path(new));
+    }
     {
         let (from, to) = (cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
         let _listing = crate::store::listing_guard(&[&from, &to]);

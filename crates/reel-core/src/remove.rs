@@ -23,7 +23,7 @@ use crate::media::{fileid_of, masters_in, masters_under, native_proxy_of, proxy_
 use crate::model::{DeletePreview, DeleteResult, ReclaimResult};
 use crate::rclone;
 use crate::review::update_marks;
-use crate::store::{forget_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp};
+use crate::store::{forget_in_cloud_cache, now_epoch, Pending, PendingOp};
 use crate::sync::{local_set_from, your_cloud_set};
 use crate::trips::trip_meta;
 use std::collections::HashMap;
@@ -235,7 +235,7 @@ pub fn delete_clips(cfg: &Config, masters: &[String]) -> Result<DeleteResult, St
     // survives and the next sync flags it as an owed cleanup. (Pulled footage is
     // excluded above: its cloud copy legitimately stays.)
     for (trip, rels) in &base_removes {
-        let _ = FileSet::update(&cfg.base_path(trip), |base| {
+        let _ = crate::sync::update_baseline(cfg, trip, |base| {
             for rel in rels {
                 base.remove(rel);
             }
@@ -366,8 +366,12 @@ pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
     })
     .map_err(|e| format!("deleted locally, but couldn't record tombstones: {e}"))?;
 
-    // Baseline + cloud cache for this trip leave with it.
-    let _ = std::fs::remove_file(cfg.base_path(trip));
+    // Baseline + cloud cache for this trip leave with it, each under the lock its
+    // edits take, after the folder (`update_baseline`).
+    {
+        let _state = crate::store::state_guard();
+        let _ = std::fs::remove_file(cfg.base_path(trip));
+    }
     {
         let cache = cfg.cloud_cache_path(trip);
         let _listing = crate::store::listing_guard(&[&cache]);

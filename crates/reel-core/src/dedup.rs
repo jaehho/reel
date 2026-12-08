@@ -26,7 +26,7 @@ use crate::model::{
     DupCopy, DupGroup, DupLoc, DupProgress, DupReport, DupResolution, DupResolveResult,
 };
 use crate::rclone;
-use crate::store::{forget_in_cloud_cache, FileSet};
+use crate::store::forget_in_cloud_cache;
 use crate::trips::trip_dirs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -432,7 +432,7 @@ pub fn resolve(
     // whose delete failed is still there, a leftover the next Sync offers to clean
     // (#75).
     for (trip, rels) in &base_removes {
-        let _ = FileSet::update(&cfg.base_path(trip), |base| {
+        let _ = crate::sync::update_baseline(cfg, trip, |base| {
             for rel in rels {
                 base.remove(rel);
             }

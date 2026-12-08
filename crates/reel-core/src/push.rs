@@ -405,7 +405,7 @@ pub fn push_trip(
             Some((rel, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
         })
         .collect();
-    let _ = FileSet::update(&cfg.base_path(trip), |base| {
+    let _ = crate::sync::update_baseline(cfg, trip, |base| {
         // Drop only the rows this push actually re-states: yours *and* still on
         // disk. A row of yours with no local file is archived footage — freed
         // locally, still in the cloud, and deliberately left in the baseline by
