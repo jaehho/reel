@@ -22,7 +22,7 @@
 
 use crate::config::Config;
 use crate::media::{
-    is_photo, native_proxy_of, proxy_ext, proxy_path, quick_fileid, shown_as_is, under,
+    has_ext, is_photo, native_proxy_of, proxy_ext, proxy_path, quick_fileid, shown_as_is, under,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -78,7 +78,8 @@ fn build(master: &Path, out: &Path) -> Result<PathBuf, String> {
 }
 
 /// A JPEG of `master`, a photo the webview can't decode, at `out`, or `out` if
-/// already cached. ffmpeg reads HEIC whole even as a phone's grid of tiles.
+/// already cached: a raw photo's own preview where it carries one, else what
+/// ffmpeg makes of it. ffmpeg reads HEIC whole even as a phone's grid of tiles.
 fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if out.is_file() {
         return Ok(out.to_path_buf());
@@ -87,18 +88,52 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(parent).map_err(|e| format!("couldn't make proxy dir: {e}"))?;
     crate::store::sweep_stale_partials(parent);
     let tmp = crate::store::temp_sibling_keep_ext(out);
-    let made = Command::new("ffmpeg")
-        .args(FF_BASE)
-        .arg(master)
-        .args(["-frames:v", "1"])
-        .arg(&tmp)
-        .status()
-        .is_ok_and(|s| s.success());
+    let made = (has_ext(master, RAW_EXT) && raw_preview(master, &tmp))
+        || Command::new("ffmpeg")
+            .args(FF_BASE)
+            .arg(master)
+            .args(["-frames:v", "1"])
+            .arg(&tmp)
+            .status()
+            .is_ok_and(|s| s.success());
     if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
         return publish(&tmp, out);
     }
     let _ = std::fs::remove_file(&tmp);
     Err(format!("ffmpeg couldn't read {}", master.display()))
+}
+
+/// The raw photo kinds reel takes, whose sensor data ffmpeg either can't read (a
+/// tiled DNG, as DJI's drones write since about 2023) or renders flat and dark.
+const RAW_EXT: &[&str] = &["dng"];
+
+/// Copy the JPEG preview the camera embedded in the raw photo `master` to `out`:
+/// the camera's own rendering, as a raw viewer's fast previews are. LibRaw's
+/// `simple_dcraw -e` writes it beside the path it is given, so it is given a
+/// link to the master in a scratch folder. False when there is none to copy,
+/// such as a preview stored as a bitmap, or LibRaw missing.
+fn raw_preview(master: &Path, out: &Path) -> bool {
+    let Some(name) = master.file_name() else {
+        return false;
+    };
+    let Ok(scratch) = tempfile::tempdir() else {
+        return false;
+    };
+    let link = scratch.path().join(name);
+    if std::os::unix::fs::symlink(master, &link).is_err() {
+        return false;
+    }
+    let extracted = Command::new("simple_dcraw")
+        .arg("-e")
+        .arg(&link)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut preview = link.into_os_string();
+    preview.push(".thumb.jpg");
+    extracted && std::fs::copy(&preview, out).is_ok()
 }
 
 /// Give a built proxy its name once it is on disk, so a power cut can't leave an
