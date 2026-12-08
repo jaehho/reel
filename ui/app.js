@@ -874,7 +874,7 @@ function tripCard(t) {
   stats.append(
     elHTML("div", null, held),
     elHTML("div", null, `<span class="n">${t.marks}</span> ${t.marks === 1 ? "mark" : "marks"}`),
-    elHTML("div", null, `<span class="n">${t.clips}</span> cut`)
+    elHTML("div", null, `<span class="n">${t.clips}</span> ${t.clips === 1 ? "cut" : "cuts"}`)
   );
   // How far through the footage you are (#55) — only once it's more than zero,
   // so an untouched trip keeps its three quiet stats.
@@ -1197,7 +1197,7 @@ async function startCut(t) {
   } finally {
     cuttingTrips.delete(t.name);
     cutProgress.delete(t.name);
-    await load(); // re-render: the "cut" stat ticks up (the state doesn't move)
+    await load(); // re-render: the "cuts" stat ticks up (the state doesn't move)
   }
 }
 
