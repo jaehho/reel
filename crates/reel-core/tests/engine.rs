@@ -7727,3 +7727,34 @@ fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
     reel_core::merge_trips(&c, "bali", "java").expect("merge ok");
     assert!(!c.lib.join("bali").exists(), "bali folded into java");
 }
+
+/// Share tells your file from the cloud's by content id, made from a file's first
+/// and last 4 MiB. The cloud's is read in two ranged reads, the second only for a
+/// file past 4 MiB, so each size here takes a different path through it (#81).
+#[test]
+fn a_cloud_files_content_id_is_the_one_its_local_copy_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping cloud content id test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    // Bytes that never repeat at a shift a misplaced read could land on.
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let body: Vec<u8> = (0..PAST_THE_ID_SAMPLES)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    for size in [3 << 20, 6 << 20, PAST_THE_ID_SAMPLES] {
+        let path = d.path().join(format!("DJI_{size}.MP4"));
+        fs::write(&path, &body[..size]).unwrap();
+        assert_eq!(
+            reel_core::rclone::fileid_at(&path.display().to_string()),
+            Some(fileid_of(&path).unwrap()),
+            "{size} bytes"
+        );
+    }
+}
