@@ -30,7 +30,8 @@ use crate::model::{Mark, MoveResult};
 use crate::rclone;
 use crate::review::{read_marks, update_marks, write_marks};
 use crate::store::{
-    forget_in_cloud_cache, note_in_cloud_cache, now_epoch, FileSet, Pending, PendingOp, PARTIAL_TAG,
+    forget_in_cloud_cache, load_cloud_cache, note_in_cloud_cache, now_epoch, CloudCache, FileSet,
+    Pending, PendingOp, PARTIAL_TAG,
 };
 use crate::sync::rel_of;
 use crate::trips::{set_trip_meta, trip_meta};
@@ -588,6 +589,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
 
     // ---- mirror in the cloud, or drop the destination's share claim ----
     let any_cloud = moved_plans.iter().any(|p| p.needs_cloud);
+    let sizes = cloud_sizes(cfg, &moved_plans);
     let cloud_synced = sync_cloud_moves(cfg, &moved_plans, dest, any_cloud);
     if any_cloud && !cloud_synced {
         let _ = set_trip_meta(&dst_dir, "share", "unknown");
@@ -596,7 +598,7 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
     // ---- keep the baseline pointing at where each in_cloud clip now lives ----
     if any_cloud {
         if cloud_synced {
-            retarget_baseline(cfg, &moved_plans, dest);
+            retarget_baseline(cfg, &moved_plans, dest, &sizes);
         } else {
             // Couldn't move in the cloud now — offline, or a move failed. Queue each
             // so a later sync replays it (server-side) rather than re-uploading
@@ -662,11 +664,38 @@ fn sync_cloud_moves(cfg: &Config, plans: &[&Plan], dest: &str, any_cloud: bool) 
     ok
 }
 
+/// The size of each in-cloud clip's cloud copy, by its new rel, as the source
+/// trip's cached listing or baseline has it: the local file's can differ (#68).
+/// Read before the cloud move, while a Sync of the source trip can still find
+/// them there; one during the move would drop the rows.
+fn cloud_sizes(cfg: &Config, plans: &[&Plan]) -> HashMap<String, u64> {
+    let mut sources: HashMap<&str, (CloudCache, FileSet)> = HashMap::new();
+    plans
+        .iter()
+        .filter(|p| p.needs_cloud)
+        .map(|p| {
+            let (cache, base) = sources.entry(&p.src_trip).or_insert_with(|| {
+                (
+                    load_cloud_cache(&cfg.cloud_cache_path(&p.src_trip)),
+                    FileSet::load(&cfg.base_path(&p.src_trip)),
+                )
+            });
+            let size = cache
+                .checked
+                .and(cache.files.get(&p.rel))
+                .or_else(|| base.get(&p.rel))
+                .or_else(|| std::fs::metadata(&p.master_dst).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            (p.new_rel.clone(), size)
+        })
+        .collect()
+}
+
 /// After a successful cloud move, move each in_cloud clip's baseline row from its
 /// source trip's file to the destination's, so sync keeps reading it as synced.
-fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str) {
-    // Work out the edits first (stat included), then apply each file under the
-    // state lock so a concurrent push/pull's rows survive.
+fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str, sizes: &HashMap<String, u64>) {
+    // Work out the edits first, then apply each file under the state lock so a
+    // concurrent push/pull's rows survive.
     let mut adds: Vec<(String, u64)> = Vec::new();
     let mut removes: HashMap<String, Vec<String>> = HashMap::new();
     for p in plans.iter().filter(|p| p.needs_cloud) {
@@ -674,10 +703,10 @@ fn retarget_baseline(cfg: &Config, plans: &[&Plan], dest: &str) {
             .entry(p.src_trip.clone())
             .or_default()
             .push(p.rel.clone());
-        let size = std::fs::metadata(&p.master_dst)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        adds.push((p.new_rel.clone(), size));
+        adds.push((
+            p.new_rel.clone(),
+            sizes.get(&p.new_rel).copied().unwrap_or(0),
+        ));
     }
     let _ = FileSet::update(&cfg.base_path(dest), |b| {
         for (rel, size) in &adds {
@@ -751,7 +780,11 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
 
     // baseline + cloud cache ride along as file renames (rows are trip-local).
     let _ = fs::rename(cfg.base_path(old), cfg.base_path(new));
-    let _ = fs::rename(cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
+    {
+        let (from, to) = (cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
+        let _listing = crate::store::listing_guard(&[&from, &to]);
+        let _ = fs::rename(from, to);
+    }
 
     // Any queued op still naming the old trip has to follow the rename, or it
     // replays against a trip that no longer exists — a queued Move *into* this trip

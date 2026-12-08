@@ -25,7 +25,8 @@ use crate::model::{
 use crate::organize::row_rel;
 use crate::rclone;
 use crate::store::{
-    load_cloud_cache, now_epoch, save_cloud_cache, CloudCache, FileSet, Pending, PendingOp,
+    forget_in_cloud_cache, listing_guard, load_cloud_cache, now_epoch, save_cloud_cache,
+    CloudCache, FileSet, Pending, PendingOp,
 };
 use crate::trips::{reads_archived, trip_dirs, trip_meta};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -291,13 +292,16 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
     let mut offline = false;
     let (r, last_check, live): (Option<FileSet>, Option<i64>, bool) = if refresh {
         if rclone::remote_ok(&cfg.remote).is_ok() {
+            let cache = cfg.cloud_cache_path(trip);
+            let listing = listing_guard(&[&cache]);
             let fetched = cloud_set(cfg, trip)?;
             let now = now_epoch();
             // Not while migrating: the listing is empty because the footage is
             // still under the old name, and caching that would outlive the rename.
             if !migrating {
-                let _ = save_cloud_cache(&cfg.cloud_cache_path(trip), now, &fetched);
+                let _ = save_cloud_cache(&cache, now, &fetched);
             }
+            drop(listing);
             // Migration: the first time we see a trip's cloud with no baseline file
             // yet, adopt what's already synced — clips present both sides, plus your
             // own cloud footage (e.g. archived raw) — so footage shared/archived
@@ -707,6 +711,7 @@ pub fn reconcile(
     if actions.push_deletions && !status.deleted_local.is_empty() {
         let remote = cfg.remote.trim_end_matches('/');
         let total = status.deleted_local.len() as u64;
+        let mut gone = Vec::new();
         for (i, it) in status.deleted_local.iter().enumerate() {
             on(SyncProgress {
                 phase: SyncPhase::Delete,
@@ -718,8 +723,11 @@ pub fn reconcile(
             });
             if rclone::delete_file(&format!("{remote}/{trip}/{}", it.rel)).unwrap_or(false) {
                 deleted += 1; // B already lacks it (dropped at delete time)
+                gone.push(it.rel.clone());
             }
         }
+        // A stopped run skips the refresh below, which would otherwise drop them.
+        forget_in_cloud_cache(&cfg.cloud_cache_path(trip), &gone);
     }
 
     let still_pending = Pending::load(&cfg.pending_path()).count_for(trip);

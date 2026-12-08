@@ -7318,3 +7318,208 @@ fn review_state_round_trips_and_resumes_the_last_clip() {
     assert_eq!(pl.last, None);
     assert!(pl.watched.is_empty());
 }
+
+/// Move carries a shared clip's size in the cloud into the trip it joins, from
+/// the source trip's cached listing or its baseline. It took the local file's
+/// size instead, so a local change made after the Share read as in sync from the
+/// cached listing, and only a refresh found it (#68).
+fn a_moved_clip_keeps_its_cloud_size(only_the_listing_knows: bool) {
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    if only_the_listing_knows {
+        reel_core::sync_status(&c, "bali", true).expect("bali listed");
+        fs::write(c.base_path("bali"), "").unwrap();
+    }
+    fs::create_dir_all(cloud.join("java")).unwrap();
+    reel_core::sync_status(&c, "java", true).expect("java's empty cloud listed");
+    let copy = recorded_copy(&c, &card);
+    File::options()
+        .write(true)
+        .open(&copy)
+        .and_then(|f| f.set_len(1_500_000))
+        .unwrap();
+
+    let r = reel_core::move_clips(&c, &[copy.display().to_string()], "java").unwrap();
+    assert_eq!(r.moved, 1);
+    for refresh in [false, true] {
+        let s = reel_core::sync_status(&c, "java", refresh).unwrap();
+        let counts = (s.to_push.len(), s.to_pull.len(), s.conflicts.len());
+        assert_eq!(
+            counts,
+            (0, 0, 1),
+            "the changed copy is a conflict (refresh {refresh})"
+        );
+    }
+}
+
+#[test]
+fn a_moved_clip_keeps_the_cloud_size_its_trips_baseline_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping moved size test");
+        return;
+    }
+    a_moved_clip_keeps_its_cloud_size(false);
+}
+
+#[test]
+fn a_moved_clip_keeps_the_cloud_size_its_trips_listing_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping moved size test");
+        return;
+    }
+    a_moved_clip_keeps_its_cloud_size(true);
+}
+
+/// A Share's note in the cached listing waits for a listing in flight and lands
+/// after it, whether the trip was listed before or not. Saved over the note, the
+/// listing put the shared clips back to "gone" until the next one; with no listing
+/// before, the note found nothing to edit (#69).
+#[test]
+fn a_share_noted_during_a_cloud_listing_lands_after_it() {
+    use reel_core::store::{
+        listing_guard, load_cloud_cache, note_in_cloud_cache, save_cloud_cache, FileSet,
+    };
+    for listed_before in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bali.cloud");
+        let mut listed = FileSet::default();
+        listed.insert("jaeho/dji/A.MP4", 10);
+        if listed_before {
+            save_cloud_cache(&p, 1, &listed).unwrap();
+        }
+        let fetching = listing_guard(&[&p]);
+        let share = {
+            let p = p.clone();
+            std::thread::spawn(move || note_in_cloud_cache(&p, &[("jaeho/dji/C.MP4".into(), 30)]))
+        };
+        std::thread::sleep(Duration::from_millis(200)); // the Share's note is waiting
+        save_cloud_cache(&p, 2, &listed).unwrap(); // the listing, which missed C, lands
+        drop(fetching);
+        share.join().unwrap();
+        let saved = load_cloud_cache(&p);
+        assert_eq!(
+            saved.files.get("jaeho/dji/C.MP4"),
+            Some(30),
+            "listed before: {listed_before}"
+        );
+        assert_eq!(saved.files.get("jaeho/dji/A.MP4"), Some(10));
+    }
+}
+
+/// Whether `op` finishes within `limit` while `cache` is held as a listing holds it.
+fn finishes_while_listed(
+    cache: &Path,
+    limit: Duration,
+    op: impl FnOnce() + Send + 'static,
+) -> bool {
+    let listing = reel_core::store::listing_guard(&[cache]);
+    let (done, finished) = std::sync::mpsc::channel();
+    let op = std::thread::spawn(move || {
+        op();
+        let _ = done.send(());
+    });
+    let in_time = finished.recv_timeout(limit).is_ok();
+    drop(listing);
+    op.join().unwrap();
+    in_time
+}
+
+/// A trip's listing, rename and delete each wait while its cached listing is
+/// held, so none lands under a listing in flight (#69); another trip's listing,
+/// which an offline cloud can stretch to minutes, holds none of them up.
+#[test]
+fn a_trips_cache_ops_wait_on_its_own_listing_and_no_other() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping listing lock test");
+        return;
+    }
+    // Held up, an op can't finish however long it waits; free, it finishes in
+    // well under this even on a loaded machine.
+    let (held_up, free) = (Duration::from_millis(300), Duration::from_secs(20));
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, _) = another_computer(d.path(), &cloud);
+    for trip in ["bali", "java"] {
+        make_trip(&c.lib, trip);
+        fs::create_dir_all(cloud.join(trip)).unwrap();
+    }
+    let (bali, java, lombok) = (
+        c.cloud_cache_path("bali"),
+        c.cloud_cache_path("java"),
+        c.cloud_cache_path("lombok"),
+    );
+    let op = |f: fn(&Config)| {
+        let c = c.clone();
+        move || f(&c)
+    };
+    let list_bali = op(|c| {
+        reel_core::sync_status(c, "bali", true).expect("bali listed");
+    });
+    assert!(!finishes_while_listed(&bali, held_up, list_bali.clone()));
+    assert!(finishes_while_listed(&java, free, list_bali));
+    let rename = op(|c| {
+        reel_core::rename_trip(c, "java", "lombok").expect("renamed");
+    });
+    assert!(!finishes_while_listed(&lombok, held_up, rename));
+    let delete = op(|c| {
+        reel_core::delete_trip(c, "lombok").expect("deleted");
+    });
+    assert!(!finishes_while_listed(&lombok, held_up, delete));
+}
+
+/// Duplicates prunes your copy that is also in the cloud; when the cloud delete
+/// fails, the cached listing keeps the clip, so the trip's status still offers to
+/// clean it up instead of losing sight of it until the next refresh (#75).
+#[test]
+fn a_pruned_copy_whose_cloud_delete_failed_stays_in_the_cached_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping dedup cache test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let state = d.path().join("state");
+    let cloud = d.path().join("cloud");
+    fs::create_dir_all(&state).unwrap();
+    let mut c = cfg(&lib, &state, None);
+    c.remote = cloud.display().to_string();
+    let (sz, rel) = (3_000_000usize, "jaeho/dji/DJI_0050.MP4");
+    make_trip(&lib, "party");
+    make_trip(&lib, "bali");
+    touch(&lib.join("party").join(rel), 0xBB, sz, FIRST);
+    touch(&lib.join("bali").join(rel), 0xBB, sz, FIRST);
+    let in_cloud = cloud.join("bali").join(rel);
+    touch(&in_cloud, 0xBB, sz, FIRST);
+    let mut listed = reel_core::store::FileSet::default();
+    listed.insert(rel, sz as u64);
+    reel_core::store::save_cloud_cache(&c.cloud_cache_path("bali"), FIRST, &listed).unwrap();
+    reel_core::store::FileSet::update(&c.base_path("bali"), |b| b.insert(rel, sz as u64)).unwrap();
+    // The cloud refuses the delete.
+    let locked = in_cloud.parent().unwrap();
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let res = reel_core::dedup::resolve(
+        &c,
+        vec![reel_core::model::DupResolution {
+            keep: dl("party", rel, true, false, sz as u64),
+            remove: vec![dl("bali", rel, true, true, sz as u64)],
+        }],
+        |_| {},
+    )
+    .unwrap();
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(res.removed_local, 1);
+    assert!(
+        !res.cloud_ok && in_cloud.is_file(),
+        "the cloud kept its copy"
+    );
+    let s = reel_core::sync_status(&c, "bali", false).unwrap();
+    let offered: Vec<&str> = s.deleted_local.iter().map(|i| i.rel.as_str()).collect();
+    assert_eq!(offered, [rel], "the next Sync offers to delete it");
+}
