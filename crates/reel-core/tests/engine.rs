@@ -7791,8 +7791,53 @@ fn a_proxy_older_than_its_master_is_made_again() {
         .status()
         .unwrap();
     assert!(made.success());
+    // The camera's own proxy beside it is the replaced clip's, older by far.
+    let lrf = video.with_extension("LRF");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=64x48:rate=15:duration=1")
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mp4"])
+        .arg(&lrf)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    File::options()
+        .write(true)
+        .open(&lrf)
+        .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(FIRST as u64)))
+        .unwrap();
     let proxy = reel_core::media::proxy_path(&video, &trip);
     touch(&proxy, 0x44, 9000, FIRST);
     reel_core::ensure_proxy(&c, "trip", &video).expect("a video proxy");
-    assert_eq!(&fs::read(&proxy).unwrap()[4..8], b"ftyp", "made again");
+    let width = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=width",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&proxy)
+        .output()
+        .unwrap();
+    assert_ne!(
+        String::from_utf8_lossy(&width.stdout).trim(),
+        "64",
+        "made again, from the master and not the replaced clip's proxy"
+    );
+
+    // A master dated ahead of the clock keeps the proxy made from it.
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(8 * 3600);
+    File::options()
+        .write(true)
+        .open(&dng)
+        .and_then(|f| f.set_modified(ahead))
+        .unwrap();
+    reel_core::ensure_proxy(&c, "trip", &dng).expect("a photo proxy");
+    let photo = reel_core::review_playlist(&c, "trip").unwrap();
+    assert!(
+        photo.clips.iter().all(|clip| clip.proxied),
+        "both play their proxies"
+    );
 }

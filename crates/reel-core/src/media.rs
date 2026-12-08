@@ -98,10 +98,15 @@ pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
 /// tool judges it: it is no older than the master. A master replaced at its path
 /// outside reel by a newer file (an edit saved over it, a plain copy) went on
 /// showing its predecessor's proxy (#79). A copy that keeps an older file's time
-/// passes, so reel's own replacements drop the proxy instead.
+/// passes, so reel's own replacements drop the proxy instead. So does a master
+/// whose time is still to come, as a card's local time read as UTC east of
+/// Greenwich gives: no proxy could be newer, and each look would make one again.
 pub fn proxy_is_current(proxy: &Path, master: &Path) -> bool {
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    matches!((modified(proxy), modified(master)), (Some(p), Some(m)) if p >= m)
+    match (modified(proxy), modified(master)) {
+        (Some(p), Some(m)) => p >= m || m > std::time::SystemTime::now(),
+        _ => false,
+    }
 }
 
 /// The extension of `master`'s proxy: a JPEG for a photo, an mp4 for video.

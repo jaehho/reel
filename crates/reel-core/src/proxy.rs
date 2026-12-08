@@ -27,6 +27,7 @@ use crate::media::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const FF_BASE: &[&str] = &["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"];
 
@@ -102,6 +103,18 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     Err(format!("ffmpeg couldn't read {}", master.display()))
 }
 
+/// How much older than its master a camera's proxy beside it can be and still be
+/// that master's: the camera closes the two together.
+const SIDECAR_SLACK: Duration = Duration::from_secs(60);
+
+/// Whether the camera's proxy `native` was recorded with the file now at
+/// `master`. One older than the master by more than [`SIDECAR_SLACK`] is a
+/// replaced master's, and a proxy made from it showed the old clip again (#79).
+fn shot_with(native: &Path, master: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    matches!((modified(native), modified(master)), (Some(n), Some(m)) if n + SIDECAR_SLACK >= m)
+}
+
 /// Give a built proxy its name once it is on disk, so a power cut can't leave an
 /// empty file there that every later call takes for a built one.
 fn publish(tmp: &Path, out: &Path) -> Result<PathBuf, String> {
@@ -126,7 +139,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
 
     // Prefer a native proxy as the source: it's small and already 720p H.264, so
     // it decodes cheaply. Else fall back to the master.
-    let native = native_proxy_of(master);
+    let native = native_proxy_of(master).filter(|n| shot_with(n, master));
     let source = native.as_deref().unwrap_or(master);
     if !source.is_file() {
         return Err(format!("nothing to build from: {}", source.display()));
