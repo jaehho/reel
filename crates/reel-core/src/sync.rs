@@ -837,9 +837,10 @@ fn replay_call(cfg: &Config, op: &PendingOp) -> bool {
         PendingOp::Rename { old, new } => {
             move_trip_folder(cfg, old, new).is_ok_and(|m| m != TripFolderMove::Failed)
         }
-        PendingOp::Purge { trip } => {
-            rclone::purge(&format!("{remote}/{trip}/{}", cfg.user)).unwrap_or(false)
-        }
+        // Scoped to your own folder, never the whole trip an unusable user would leave.
+        PendingOp::Purge { trip } => cfg
+            .user_scope()
+            .is_ok_and(|me| rclone::purge(&format!("{remote}/{trip}/{me}")).unwrap_or(false)),
     }
 }
 

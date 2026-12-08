@@ -8723,6 +8723,42 @@ fn a_trip_of_friends_footage_alone_syncs_after_they_take_it_away_and_after_a_ren
     );
 }
 
+/// A deleted trip's purge that failed online left nothing queued: the trip was
+/// gone here, so no later sync could find your footage still in the cloud.
+#[test]
+fn a_deleted_trips_purge_that_fails_online_stays_queued() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (_lib, cloud, c, _trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    let locked = |mode| fs::set_permissions(cloud.join("bali"), fs::Permissions::from_mode(mode));
+    locked(0o555).unwrap();
+    let r = reel_core::delete_trip(&c, "bali");
+    locked(0o755).unwrap();
+    assert!(
+        !r.expect("deleted here").cloud_ok,
+        "the cloud refused the purge"
+    );
+    assert_eq!(
+        reel_core::store::Pending::load(&c.pending_path())
+            .rows
+            .len(),
+        1
+    );
+
+    reel_core::reconcile_all(&c, |_| {}).expect("sync");
+    assert!(reel_core::store::Pending::load(&c.pending_path())
+        .rows
+        .is_empty());
+    assert!(
+        !cloud.join("bali/jaeho").exists(),
+        "purged on the next sync"
+    );
+}
+
 /// A trip shared before baselines were kept has only its share flag to say its
 /// footage is in the cloud. Without the check its first refresh under a wrong
 /// cloud wrote an empty baseline, which then read its archived clips as

@@ -348,6 +348,13 @@ pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
         cloud_clips,
         ..
     } = preview_of(cfg, trip, &dir);
+    // `purge` is recursive: an unusable user would scope it to the whole trip and
+    // take every contributor's footage. Refused before anything goes.
+    let me = if shared {
+        cfg.user_scope()?.to_string()
+    } else {
+        String::new()
+    };
 
     // Content ids this trip owns, so a copy still on a card reads as discarded.
     // Read now, applied after the directory goes — each under the state lock, so a
@@ -380,19 +387,17 @@ pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
     let mut in_cloud = 0usize;
     let mut cloud_ok = true;
     if shared {
-        if rclone::remote_ok(&cfg.remote).is_ok() {
-            // `purge` is recursive: an unusable user would scope it to the whole
-            // trip and take every contributor's footage.
-            let me = cfg.user_scope()?;
-            let path = format!("{}/{}/{}", cfg.remote.trim_end_matches('/'), trip, me);
-            if rclone::purge(&path).unwrap_or(false) {
-                in_cloud = cloud_clips;
-            } else {
-                cloud_ok = false;
-            }
+        let path = format!("{}/{}/{}", cfg.remote.trim_end_matches('/'), trip, me);
+        let purged = rclone::remote_ok(&cfg.remote).is_ok()
+            && crate::sync::require_cloud_root(cfg).is_ok()
+            && rclone::purge(&path).unwrap_or(false);
+        if purged {
+            in_cloud = cloud_clips;
         } else {
-            // Offline: the local trip is gone, so no later per-trip sync could
-            // re-derive that your subtree is still up there. Queue the purge.
+            // Offline, under a wrong cloud folder, or a purge that failed or was
+            // cut off: the local trip is gone, so no later per-trip sync could
+            // re-derive that your subtree is still up there. Queue the purge;
+            // its replay finds out whether a cut-off one landed after all.
             let _ = Pending::update(&cfg.pending_path(), |p| {
                 p.push(
                     now_epoch(),
