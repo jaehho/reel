@@ -164,6 +164,8 @@ fn main() {
         .setup(|_app| {
             #[cfg(target_os = "linux")]
             pin_page_zoom(_app);
+            #[cfg(target_os = "linux")]
+            quit_on_signals(_app.handle());
             Ok(())
         })
         .manage(commands::ClipBase(clip_base))
@@ -216,6 +218,30 @@ fn main() {
             commands::log_event,
             commands::log_path,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running reel");
+        .build(tauri::generate_context!())
+        .expect("error while running reel")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                reel_core::log::info("tauri", "reel exiting");
+            }
+        });
+}
+
+/// Log a quit asked for by a signal, then quit as the window's close does, so
+/// a reel found gone says why (#97): a closed window logs only "reel exiting",
+/// and a kill no signal handler sees (SIGKILL, the OOM killer) logs nothing.
+#[cfg(target_os = "linux")]
+fn quit_on_signals(app: &tauri::AppHandle) {
+    for (signum, name) in [
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGINT, "SIGINT"),
+    ] {
+        let app = app.clone();
+        gtk::glib::unix_signal_add(signum, move || {
+            reel_core::log::info("tauri", &format!("reel got {name}; quitting"));
+            app.exit(128 + signum);
+            gtk::glib::ControlFlow::Break
+        });
+    }
 }
