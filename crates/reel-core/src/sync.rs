@@ -19,8 +19,8 @@ use crate::config::Config;
 use crate::ledger::{Ledger, LedgerRow};
 use crate::media::{has_ext, masters_in, CAPTURE_EXT};
 use crate::model::{
-    CloudClip, SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip, SyncProgress,
-    SyncResult, TripSync,
+    CloudClip, CloudClips, SyncActions, SyncBrief, SyncItem, SyncPhase, SyncPlan, SyncPlanTrip,
+    SyncProgress, SyncResult, TripSync,
 };
 use crate::organize::row_rel;
 use crate::rclone;
@@ -483,7 +483,7 @@ fn cloud_only_items(
 /// (#17): the content id keys the poster cache, which outlives the footage, and
 /// the capture time orders the clips. A clip this computer never imported (a
 /// friend's) has neither. Network-free, like `brief`.
-pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<Vec<CloudClip>, String> {
+pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<CloudClips, String> {
     if !valid_trip(trip) {
         return Err(format!("not a trip name: {trip:?}"));
     }
@@ -491,12 +491,13 @@ pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<Vec<CloudClip>, String> {
     let masters = masters_in(&dir);
     let l = local_set_from(&masters, &dir);
     let ledger = Ledger::load(&cfg.ledger_path());
+    let cache = load_cloud_cache(&cfg.cloud_cache_path(trip));
     let items = cloud_only_items(
         cfg,
         trip,
         &l,
         &FileSet::load(&cfg.base_path(trip)),
-        &load_cloud_cache(&cfg.cloud_cache_path(trip)),
+        &cache,
         &Pending::load(&cfg.pending_path()),
         &ledger,
         reads_archived(&dir, masters.len()),
@@ -525,7 +526,10 @@ pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<Vec<CloudClip>, String> {
             &b.item.rel,
         ))
     });
-    Ok(clips)
+    Ok(CloudClips {
+        clips,
+        checked: cache.checked,
+    })
 }
 
 /// Compact status for the dashboard card — tier-1 "to share" always, plus the

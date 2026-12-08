@@ -646,6 +646,12 @@ main {
   background: center / 34px no-repeat
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238c857c' stroke-width='1.4'%3E%3Crect x='3' y='5' width='18' height='14' rx='2'/%3E%3Cpath d='M3 9.5h18M3 14.5h18M8 5v14M16 5v14'/%3E%3C/svg%3E");
   opacity: 0.5;
+  transition: opacity 0.45s var(--ease);
+}
+/* The placeholder is drawn after the cover, so over it: it goes once the cover
+   has loaded (#71). */
+.cover-wrap:has(.cover.loaded)::after {
+  opacity: 0;
 }
 .cover {
   position: absolute;
@@ -1430,12 +1436,14 @@ body.reviewing {
 #player.photo .stage video {
   display: none;
 }
-/* A photo has no timeline: hide the transport (play/scrub/time), the key hints,
-   and the mark controls — leaving the stage and the filmstrip to step through.
-   The ⋯ stays: a photo is a capture you can relocate or discard like any other. */
+/* A photo has no timeline: hide the transport (play/scrub/time) and the mark
+   controls — leaving the stage and the filmstrip to step through. The ⋯ stays: a
+   photo is a capture you can relocate or discard like any other. Its key hints
+   keep only what a photo takes, so the slideshow says how to pause it (#74). */
 #player.photo .transport,
-#player.photo .keyhints,
-#player.photo #player-list {
+#player.photo #player-list,
+#player.photo .keyhints > :not(.on-photo),
+#player:not(.photo) .keyhints > .photo-only {
   display: none;
 }
 .stage-over {

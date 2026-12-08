@@ -2,7 +2,7 @@
 //! fresh Config from the environment so the GUI honours the same env knobs.
 
 use reel_core::{
-    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, CloudClip, Config, Contributor,
+    ArchivePlan, ArchiveProgress, ArchiveResult, CardInfo, CloudClips, Config, Contributor,
     CutProgress, CutResult, DeletePreview, DeleteResult, DupProgress, DupReport, DupResolution,
     DupResolveResult, ImportProgress, ImportResult, Mark, MoveResult, Playlist, PullProgress,
     PullResult, PushProgress, PushResult, ReclaimPlan, ReclaimResult, RecopyResult, Sharee,
@@ -597,7 +597,7 @@ pub async fn sync_status(trip: String, refresh: bool) -> Result<TripSync, String
 /// through an archived trip (#17). Off the UI thread, since it walks the trip and
 /// reads the ledger; network-free.
 #[tauri::command]
-pub async fn cloud_clips(trip: String) -> Result<Vec<CloudClip>, String> {
+pub async fn cloud_clips(trip: String) -> Result<CloudClips, String> {
     let cfg = Config::from_env();
     match tauri::async_runtime::spawn_blocking(move || reel_core::cloud_clips(&cfg, &trip)).await {
         Ok(result) => result,

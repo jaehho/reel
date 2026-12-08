@@ -2333,6 +2333,7 @@ fn an_archived_trip_lists_its_cloud_clips_in_capture_order_with_their_poster_key
     let listed = || {
         reel_core::cloud_clips(&c, "bali")
             .unwrap()
+            .clips
             .into_iter()
             .map(|k| (k.item.name, k.fileid, k.captured))
             .collect::<Vec<_>>()
@@ -2383,7 +2384,7 @@ fn an_archived_trip_still_lists_clips_shared_after_its_cloud_was_listed_empty() 
     let c = archive_one_clip(d.path(), &d.path().join("cloud"), |c| {
         reel_core::sync_status(c, "bali", true).expect("listing of an empty cloud ok");
     });
-    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().clips.len(), 1);
     assert_eq!(card_in_cloud(&c, "bali"), 1);
 }
 
@@ -2399,7 +2400,7 @@ fn an_archived_trip_with_no_sync_records_lists_the_clips_its_ledger_knows() {
     let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
     fs::remove_file(c.base_path("bali")).unwrap();
     let _ = fs::remove_file(c.cloud_cache_path("bali"));
-    let clips = reel_core::cloud_clips(&c, "bali").unwrap();
+    let clips = reel_core::cloud_clips(&c, "bali").unwrap().clips;
     assert_eq!(clips.len(), 1);
     assert!(clips[0].fileid.is_some() && clips[0].captured == Some(FIRST));
     assert_eq!(card_in_cloud(&c, "bali"), 1);
@@ -2422,7 +2423,7 @@ fn an_archived_trip_renamed_offline_offers_restore_where_it_lists_its_clips() {
     reel_core::rename_trip(&c_off, "bali", "flores").expect("rename queued offline");
 
     assert_eq!(card_in_cloud(&c, "flores"), 1);
-    assert_eq!(reel_core::cloud_clips(&c, "flores").unwrap().len(), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "flores").unwrap().clips.len(), 1);
     for refresh in [false, true] {
         let s = reel_core::sync_status(&c, "flores", refresh).unwrap();
         assert_eq!(
@@ -2445,7 +2446,7 @@ fn an_archived_trip_with_an_empty_baseline_lists_the_clips_its_ledger_knows() {
     let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
     fs::write(c.base_path("bali"), "").unwrap();
     let _ = fs::remove_file(c.cloud_cache_path("bali"));
-    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().len(), 1);
+    assert_eq!(reel_core::cloud_clips(&c, "bali").unwrap().clips.len(), 1);
     assert_eq!(card_in_cloud(&c, "bali"), 1);
 }
 
@@ -7529,4 +7530,107 @@ fn a_pruned_copy_whose_cloud_delete_failed_stays_in_the_cached_listing() {
     let s = reel_core::sync_status(&c, "bali", false).unwrap();
     let offered: Vec<&str> = s.deleted_local.iter().map(|i| i.rel.as_str()).collect();
     assert_eq!(offered, [rel], "the next Sync offers to delete it");
+}
+
+/// WebKitGTK decodes no HEIF or raw photo, so Review showed a HEIC as "won't
+/// load" (#73). Its proxy is a JPEG ffmpeg makes, whole even when the HEIC is a
+/// phone's grid of tiles; a photo the webview shows needs none.
+#[test]
+fn a_heic_photo_gets_a_jpeg_proxy_and_a_jpeg_needs_none() {
+    let heif_enc = std::process::Command::new("heif-enc")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !have_ffmpeg() || !heif_enc {
+        eprintln!("ffmpeg or heif-enc not found; skipping photo proxy test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let dir = lib.join("trip/jaeho/phone");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(lib.join("trip/.reel"), "").unwrap();
+    let png = d.path().join("src.png");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=1024x768:rate=1:duration=1")
+        .args(["-frames:v", "1"])
+        .arg(&png)
+        .status()
+        .is_ok_and(|s| s.success());
+    let heic = dir.join("IMG_0001.HEIC");
+    let tiled = std::process::Command::new("heif-enc")
+        .args(["--cut-tiles", "512", "-o"])
+        .arg(&heic)
+        .arg(&png)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(made && tiled, "a tiled HEIC to show");
+    let jpeg = dir.join("IMG_0002.JPG");
+    fs::copy(&png, &jpeg).unwrap();
+
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let proxy = reel_core::ensure_proxy(&c, "trip", &heic).expect("a photo proxy");
+    assert_eq!(proxy.extension().unwrap(), "jpg");
+    let size = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,width,height",
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(&proxy)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&size.stdout).trim(),
+        "mjpeg,1024,768"
+    );
+    let listed = reel_core::review_playlist(&c, "trip").unwrap().clips;
+    let shown = listed.iter().find(|k| k.name == "IMG_0001.HEIC").unwrap();
+    assert_eq!(
+        shown.play,
+        proxy.display().to_string(),
+        "Review shows the proxy"
+    );
+    assert_eq!(reel_core::ensure_proxy(&c, "trip", &jpeg).unwrap(), jpeg);
+}
+
+/// A photo's JPEG proxy moves with it and goes when it is deleted, and never takes
+/// the name of a Live Photo's video proxy beside it: delete and Move knew only
+/// video proxies, so a deleted HEIC removed its MOV's proxy and left its own.
+#[test]
+fn a_photos_proxy_moves_and_goes_with_it_and_spares_its_live_videos() {
+    use reel_core::media::proxy_path;
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let (bali, java) = (make_trip(&lib, "bali"), make_trip(&lib, "java"));
+    let (moved, gone, live) = (
+        bali.join("jaeho/phone/IMG_0001.HEIC"),
+        bali.join("jaeho/phone/IMG_0002.HEIC"),
+        bali.join("jaeho/phone/IMG_0002.MOV"),
+    );
+    for (i, m) in [&moved, &gone, &live].into_iter().enumerate() {
+        touch(m, i as u8, 1000, FIRST);
+        touch(&proxy_path(m, &bali), 0xC0 + i as u8, 100, FIRST);
+    }
+    assert_ne!(proxy_path(&gone, &bali), proxy_path(&live, &bali));
+
+    let r = reel_core::move_clips(&c, &[moved.display().to_string()], "java").unwrap();
+    assert_eq!(r.moved, 1);
+    let there = java.join("jaeho/phone/IMG_0001.HEIC");
+    assert!(
+        proxy_path(&there, &java).is_file(),
+        "the proxy moved with it"
+    );
+    assert!(!proxy_path(&moved, &bali).exists());
+
+    reel_core::delete_clips(&c, &[gone.display().to_string()]).expect("delete ok");
+    assert!(!proxy_path(&gone, &bali).exists(), "its proxy went with it");
+    assert!(
+        proxy_path(&live, &bali).is_file(),
+        "the Live Photo's video kept its own"
+    );
 }

@@ -77,6 +77,37 @@ pub fn is_photo(p: &Path) -> bool {
     has_ext(p, PHOTO_EXT)
 }
 
+/// The photo kinds the webview decodes itself, measured on WebKitGTK 2.54 in the
+/// dev reel: HEIC, HEIF and DNG read "won't load" (#73), so they are shown
+/// through a JPEG proxy.
+const WEBVIEW_PHOTO_EXT: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+/// Where `master`'s review proxy is cached in `trip`: under `.proxies/`, named
+/// by its path in the trip. A photo's keeps the photo's extension before `.jpg`,
+/// so `X.HEIC` and `X.DNG` in one folder never share one.
+pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
+    let stem = rel_stem(master, trip);
+    let name = match master.extension().filter(|_| is_photo(master)) {
+        Some(ext) => format!("{stem}.{}.jpg", ext.to_string_lossy()),
+        None => format!("{stem}.mp4"),
+    };
+    trip.join(".proxies").join(name)
+}
+
+/// The extension of `master`'s proxy: a JPEG for a photo, an mp4 for video.
+pub fn proxy_ext(master: &Path) -> &'static str {
+    if is_photo(master) {
+        "jpg"
+    } else {
+        "mp4"
+    }
+}
+
+/// A photo the webview shows as it is, with no proxy.
+pub fn shown_as_is(master: &Path) -> bool {
+    has_ext(master, WEBVIEW_PHOTO_EXT)
+}
+
 /// DJI writes a panorama's raw source frames under `DCIM/PANORAMA/<seq>/` and the
 /// finished, stitched panorama as an ordinary photo beside the videos. reel imports
 /// the stitched photo; the source frames are disposable sidecars (swept off the card

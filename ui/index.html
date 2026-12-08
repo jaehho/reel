@@ -379,7 +379,7 @@
           <video id="video" playsinline preload="auto"></video>
           <img id="photo" class="stage-photo" alt="" hidden />
           <div class="photo-dwell" id="photo-dwell" hidden aria-hidden="true"><div class="photo-dwell-fill" id="photo-dwell-fill"></div></div>
-          <div class="shuttle-tag on" id="photo-paused" hidden>Paused · <kbd>space</kbd> goes on</div>
+          <div class="shuttle-tag on" id="photo-paused" role="status" hidden>Paused · <kbd>space</kbd> goes on</div>
           <div class="stage-over" id="stage-over" hidden></div>
           <div class="shuttle-tag" id="shuttle-tag" hidden aria-hidden="true"></div>
           <div class="zone-tag" id="zone-tag" hidden aria-hidden="true"></div>
@@ -427,12 +427,13 @@
           <span class="kh edit-hint"><kbd>e</kbd>name</span>
           <span class="kh edit-hint"><kbd>s</kbd>still</span>
           <span class="kh-sep edit-hint"></span>
+          <span class="kh on-photo photo-only"><kbd>space</kbd>pause</span>
           <span class="kh"><kbd>space</kbd>play</span>
           <span class="kh"><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd>shuttle</span>
           <span class="kh"><kbd>←</kbd><kbd>→</kbd>seek</span>
-          <span class="kh"><kbd>[</kbd><kbd>]</kbd>clip</span>
-          <span class="kh-sep"></span>
-          <span class="kh"><kbd>?</kbd>keys</span>
+          <span class="kh on-photo"><kbd>[</kbd><kbd>]</kbd>clip</span>
+          <span class="kh-sep on-photo"></span>
+          <span class="kh on-photo"><kbd>?</kbd>keys</span>
         </div>
         <div class="filmstrip" id="filmstrip"></div>
       </footer>

@@ -19,7 +19,9 @@
 
 use crate::config::Config;
 use crate::ledger::Ledger;
-use crate::media::{captured_at, fileid_of, has_ext, masters_in, rel_stem, under, CAPTURE_EXT};
+use crate::media::{
+    captured_at, fileid_of, has_ext, is_photo, masters_in, proxy_path, rel_stem, under, CAPTURE_EXT,
+};
 use crate::model::{
     DupCopy, DupGroup, DupLoc, DupProgress, DupReport, DupResolution, DupResolveResult,
 };
@@ -224,6 +226,7 @@ pub fn scan(cfg: &Config) -> Result<DupReport, String> {
                 local: l.local,
                 in_cloud: l.in_cloud,
                 mine: person_of(&l.rel) == user,
+                photo: is_photo(Path::new(&l.rel)),
                 path: l.path.as_ref().map(|p| p.display().to_string()),
                 captured,
                 marks,
@@ -362,12 +365,7 @@ pub fn resolve(
                 removed_any = true;
                 crate::remove::remove_sidecars(&lp);
                 let stem = rel_stem(&lp, &cfg.lib.join(&rm.trip));
-                let _ = std::fs::remove_file(
-                    cfg.lib
-                        .join(&rm.trip)
-                        .join(".proxies")
-                        .join(format!("{stem}.mp4")),
-                );
+                let _ = std::fs::remove_file(proxy_path(&lp, &cfg.lib.join(&rm.trip)));
                 // The pruned master's finished cuts live in its trip's clips/;
                 // hand them to the survivor's trip rather than strand them.
                 if keep_local_ok && rm.trip != r.keep.trip {

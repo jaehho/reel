@@ -1906,9 +1906,9 @@ async function openShelf(t) {
     openSync(t, "restoreCloud");
   };
   shelfDlg.showModal();
-  let clips;
+  let clips, checked;
   try {
-    clips = await invoke("cloud_clips", { trip: t.name });
+    ({ clips, checked } = await invoke("cloud_clips", { trip: t.name }));
   } catch (e) {
     if (gen !== shelfGen || !shelfDlg.open) return;
     $("#shelf-error").textContent = String(e);
@@ -1916,14 +1916,16 @@ async function openShelf(t) {
     return;
   }
   if (gen !== shelfGen || !shelfDlg.open) return;
+  // The count is this computer's records, as of its last look at the cloud (#74).
+  const when = checked ? `checked ${ago(checked)}` : "not checked yet";
   if (!clips.length) {
-    $("#shelf-meta").textContent = "No clip of this trip is listed in the cloud.";
+    $("#shelf-meta").textContent = `No clip of this trip is listed in the cloud · ${when}.`;
     return;
   }
   const bytes = clips.reduce((n, k) => n + k.bytes, 0);
   $("#shelf-meta").textContent = `${plural(clips.length, "clip")} in the cloud · ${fmtBytes(
     bytes
-  )}. These are the pictures this computer kept of them; restore the trip to play them.`;
+  )} · ${when}. These are the pictures this computer kept of them; restore the trip to play them.`;
   const grid = $("#shelf-grid");
   let day;
   for (const k of clips) {
@@ -2293,7 +2295,8 @@ async function openClipPreview(c) {
     proxied: !!c.proxied,
     hasProxy: !!c.hasProxy,
     stub: false, // loadClip's health probe flags what can't play
-    photo: c.photo ?? /\.(jpe?g|png|heic|webp)$/i.test(name),
+    // The engine's PHOTO_EXT (media.rs), for a caller that doesn't say.
+    photo: c.photo ?? /\.(jpe?g|png|heic|heif|webp|dng)$/i.test(name),
     person: c.person || "",
     mine: c.mine ?? true,
   };
@@ -2519,8 +2522,25 @@ function showPhoto(c, i, dir) {
   };
   // Stepping and the slideshow pass a photo that won't load, as they pass a clip
   // that won't play; picking it shows why.
-  photoEl.onerror = () => {
+  photoEl.onerror = async () => {
     if (!P.open || curClip() !== c) return;
+    // A kind the webview can't decode (HEIC, HEIF, DNG) is shown through a JPEG
+    // ffmpeg makes once, as a clip it can't play is through a video proxy (#73).
+    if (!c.proxied) {
+      showStageOverlay(`Preparing ${c.name}…`, true);
+      const proxy = await invoke(
+        P.preview ? "make_card_proxy" : "make_proxy",
+        P.preview ? { master: c.master } : { trip: P.trip, master: c.master }
+      ).catch(() => null);
+      if (!P.open || curClip() !== c) return;
+      hideStageOverlay();
+      c.proxied = true;
+      if (proxy) {
+        c.play = proxy;
+        photoEl.src = clipUrl(proxy);
+        return;
+      }
+    }
     const next = dir ? nextPlayable(i + dir, dir) : -1;
     if (next >= 0) return loadClip(next, null, dir);
     showStageError(`“${c.name}” won't load.`);

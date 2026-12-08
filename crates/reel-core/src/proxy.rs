@@ -21,7 +21,9 @@
 //! frame-for-frame with its master so it can stand in for it in a timeline.
 
 use crate::config::Config;
-use crate::media::{is_photo, native_proxy_of, quick_fileid, rel_stem, under};
+use crate::media::{
+    is_photo, native_proxy_of, proxy_ext, proxy_path, quick_fileid, shown_as_is, under,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -45,15 +47,10 @@ pub fn ensure_proxy(cfg: &Config, trip: &str, master: &Path) -> Result<PathBuf, 
     if !under(master, &cfg.lib) {
         return Err("clip is outside the library".into());
     }
-    // A photo needs no proxy — it's shown directly as an image.
-    if is_photo(master) {
+    if shown_as_is(master) {
         return Ok(master.to_path_buf());
     }
-    let dir = cfg.lib.join(trip);
-    let out = dir
-        .join(".proxies")
-        .join(format!("{}.mp4", rel_stem(master, &dir)));
-    build_proxy(master, &out)
+    build(master, &proxy_path(master, &cfg.lib.join(trip)))
 }
 
 /// A card-preview proxy for a clip still on the card, cached by content id under
@@ -63,12 +60,58 @@ pub fn ensure_card_proxy(cfg: &Config, master: &Path) -> Result<PathBuf, String>
     if !cfg.clip_roots().iter().any(|r| under(master, r)) {
         return Err("clip is outside the library or a card".into());
     }
-    // A photo needs no proxy — it's shown directly as an image.
-    if is_photo(master) {
+    if shown_as_is(master) {
         return Ok(master.to_path_buf());
     }
-    let out = cfg.card_proxy_path(&quick_fileid(master));
-    build_proxy(master, &out)
+    let out = cfg
+        .card_proxy_path(&quick_fileid(master))
+        .with_extension(proxy_ext(master));
+    build(master, &out)
+}
+
+fn build(master: &Path, out: &Path) -> Result<PathBuf, String> {
+    if is_photo(master) {
+        build_photo_proxy(master, out)
+    } else {
+        build_proxy(master, out)
+    }
+}
+
+/// A JPEG of `master`, a photo the webview can't decode, at `out`, or `out` if
+/// already cached. ffmpeg reads HEIC whole even as a phone's grid of tiles.
+fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
+    if out.is_file() {
+        return Ok(out.to_path_buf());
+    }
+    let parent = out.parent().ok_or("no proxy dir")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("couldn't make proxy dir: {e}"))?;
+    crate::store::sweep_stale_partials(parent);
+    let tmp = crate::store::temp_sibling_keep_ext(out);
+    let made = Command::new("ffmpeg")
+        .args(FF_BASE)
+        .arg(master)
+        .args(["-frames:v", "1"])
+        .arg(&tmp)
+        .status()
+        .is_ok_and(|s| s.success());
+    if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
+        return publish(&tmp, out);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!("ffmpeg couldn't read {}", master.display()))
+}
+
+/// Give a built proxy its name once it is on disk, so a power cut can't leave an
+/// empty file there that every later call takes for a built one.
+fn publish(tmp: &Path, out: &Path) -> Result<PathBuf, String> {
+    let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
+    let f = std::fs::File::open(tmp).map_err(save)?;
+    crate::durable::sync_file(&f, tmp).map_err(save)?;
+    std::fs::rename(tmp, out).map_err(save)?;
+    if let Some(dir) = out.parent() {
+        let _ = crate::durable::sync_dir(dir);
+    }
+    Ok(out.to_path_buf())
 }
 
 /// Build a clean, single-stream, webview-playable, all-intra proxy for `master` at
@@ -151,14 +194,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("ffmpeg won't start: {e} (is it installed?)"))?;
 
     if output.status.success() && tmp.is_file() {
-        let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
-        let f = std::fs::File::open(&tmp).map_err(save)?;
-        crate::durable::sync_file(&f, &tmp).map_err(save)?;
-        std::fs::rename(&tmp, out).map_err(save)?;
-        if let Some(dir) = out.parent() {
-            let _ = crate::durable::sync_dir(dir);
-        }
-        Ok(out.to_path_buf())
+        publish(&tmp, out)
     } else {
         let _ = std::fs::remove_file(&tmp);
         // Surface ffmpeg's own reason (last stderr line) so a failure is diagnosable.
