@@ -872,10 +872,10 @@ function tripCard(t) {
   const held =
     t.state === "archived"
       ? `<span class="n">${t.sync.cloudOnly}</span> in cloud`
-      : `<span class="n">${t.masters}</span> clips`;
+      : `<span class="n">${t.masters}</span> ${t.masters === 1 ? "clip" : "clips"}`;
   stats.append(
     elHTML("div", null, held),
-    elHTML("div", null, `<span class="n">${t.marks}</span> marks`),
+    elHTML("div", null, `<span class="n">${t.marks}</span> ${t.marks === 1 ? "mark" : "marks"}`),
     elHTML("div", null, `<span class="n">${t.clips}</span> cut`)
   );
   // How far through the footage you are (#55) — only once it's more than zero,
