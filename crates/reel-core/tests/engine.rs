@@ -8878,20 +8878,22 @@ fn a_cloud_folder_that_isnt_there_is_refused_once_trips_were_shared() {
     );
 }
 
-/// Once a folder under the wrong name exists (made by an older reel, or by
-/// hand), the trip's own check still holds: its folder there has none of the
-/// footage this computer last saw.
+/// In a cloud folder that holds the other trips, one trip's folder emptied of
+/// your footage, all but the folders a failed move leaves, is refused on its
+/// own: its folder holds none of the footage this computer last saw there.
 #[test]
-fn a_wrong_cloud_folder_that_exists_still_holds_none_of_the_trips_footage() {
+fn a_trip_folder_emptied_of_your_footage_is_refused_on_its_own() {
     if !have_rclone() {
         return;
     }
     let d = tempfile::tempdir().unwrap();
-    let (mut c, _trip, base, cache) = shared_with_a_freed_clip(d.path());
-    let wrong = d.path().join("Reels");
-    touch(&wrong.join("aaa/jaeho/dji/DJI_0100.MP4"), 3, 1_000_000, 1);
-    fs::create_dir_all(wrong.join("bali/jaeho/dji")).unwrap(); // a failed move's folders
-    c.remote = wrong.display().to_string();
+    let (c, _trip, base, cache) = shared_with_a_freed_clip(d.path());
+    let java = make_trip(&c.lib, "java");
+    touch(&java.join("jaeho/dji/DJI_0100.MP4"), 3, 1_000_000, 1);
+    reel_core::push_trip(&c, "java", |_| {}).expect("another trip shared");
+    let wrong = d.path().join("cloud");
+    fs::remove_dir_all(wrong.join("bali/jaeho")).unwrap();
+    fs::create_dir_all(wrong.join("bali/jaeho/dji")).unwrap();
 
     let err = reel_core::reconcile(&c, "bali", every_leg(), |_| {}).expect_err("a sync");
     assert!(err.contains("holds none of your footage"), "{err}");
@@ -8926,6 +8928,13 @@ fn a_wrong_cloud_folder_holding_none_of_the_shared_trips_takes_no_first_share() 
     c.remote = wrong.display().to_string();
     let fresh = make_trip(&lib, "java");
     touch(&fresh.join("jaeho/dji/DJI_0100.MP4"), 3, 1_000_000, 1);
+    let err = reel_core::push_trip(&c, "java", |_| {}).expect_err("a first Share");
+    assert!(err.contains("holds none of the trips"), "{err}");
+    assert!(!wrong.join("java").exists());
+
+    // Nor one that holds a folder named like a shared trip, with none of your
+    // footage in it (#95).
+    touch(&wrong.join("bali/bob/dji/DJI_0900.MP4"), 4, 1_000, 1);
     let err = reel_core::push_trip(&c, "java", |_| {}).expect_err("a first Share");
     assert!(err.contains("holds none of the trips"), "{err}");
     assert!(!wrong.join("java").exists());

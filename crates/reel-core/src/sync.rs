@@ -349,7 +349,11 @@ pub(crate) fn require_cloud_root(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
     let root = cfg.remote.trim_end_matches('/');
-    if rclone::dirs(root)?.iter().any(|d| known.contains(d)) {
+    let present: Vec<String> = rclone::dirs(root)?
+        .into_iter()
+        .filter(|d| known.contains(d))
+        .collect();
+    if !present.is_empty() && holds_your_footage(cfg, root, &present)? {
         return Ok(());
     }
     Err(format!(
@@ -357,6 +361,32 @@ pub(crate) fn require_cloud_root(cfg: &Config) -> Result<(), String> {
          so reel changed nothing. Set REEL_REMOTE to the folder that holds your trips, then \
          start reel again."
     ))
+}
+
+/// How many trips [`holds_your_footage`] asks about before it concludes: enough
+/// that footage removed from one trip by hand doesn't refuse the whole cloud.
+const TRIPS_SAMPLED: usize = 3;
+
+/// Whether your folder in one of `trips`, folders found at `root` whose
+/// baselines list footage of yours, holds any file (#95): a wrong folder can
+/// hold a folder named like one of your trips, but not your footage in it.
+/// Any file, not one the baseline names, since a mend renames clips in the
+/// cloud by hand. Trips known only by a share flag or a queued op list no
+/// footage, so with none other their names are taken on trust.
+fn holds_your_footage(cfg: &Config, root: &str, trips: &[String]) -> Result<bool, String> {
+    let mine = format!("{}/", cfg.user);
+    let yours = trips.iter().filter(|trip| {
+        let base = FileSet::load(&cfg.base_path(trip));
+        base.files.keys().any(|rel| rel.starts_with(&mine))
+    });
+    let mut asked = 0;
+    for trip in yours.take(TRIPS_SAMPLED) {
+        if !rclone::lsjson(&format!("{root}/{trip}/{}", cfg.user))?.is_empty() {
+            return Ok(true);
+        }
+        asked += 1;
+    }
+    Ok(asked == 0)
 }
 
 /// The trips whose folders this computer last saw in the cloud: each with a
@@ -878,7 +908,19 @@ pub fn reconcile(
     cfg: &Config,
     trip: &str,
     actions: SyncActions,
+    on: impl FnMut(SyncProgress),
+) -> Result<SyncResult, String> {
+    reconcile_trip(cfg, trip, actions, on, false)
+}
+
+/// [`reconcile`], skipping the check of the cloud folder when `root_checked`:
+/// the sweep checks it once for all its trips.
+fn reconcile_trip(
+    cfg: &Config,
+    trip: &str,
+    actions: SyncActions,
     mut on: impl FnMut(SyncProgress),
+    root_checked: bool,
 ) -> Result<SyncResult, String> {
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
@@ -896,7 +938,14 @@ pub fn reconcile(
         stopped: true,
         ..Default::default()
     };
-    match rclone::remote_ok(&cfg.remote).and_then(|()| require_cloud_root(cfg)) {
+    let checked = rclone::remote_ok(&cfg.remote).and_then(|()| {
+        if root_checked {
+            Ok(())
+        } else {
+            require_cloud_root(cfg)
+        }
+    });
+    match checked {
         Err(_) if crate::cancel::stopped() => return Ok(stopped_here(0)),
         checked => checked?,
     }
@@ -1143,11 +1192,12 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
         // One trip failing (a bad remote path, say) shouldn't abort the sweep.
         // Each event is stamped with this trip's place in the sweep so the UI can
         // show an overall "trip X of Y" alongside the per-trip line.
-        match reconcile(cfg, name, acts, |mut p| {
+        let progress = |mut p: SyncProgress| {
             p.trip_index = trip_index;
             p.trip_count = trip_count;
             on(p);
-        }) {
+        };
+        match reconcile_trip(cfg, name, acts, progress, true) {
             Ok(r) => {
                 pushed += r.pushed;
                 pulled += r.pulled;
