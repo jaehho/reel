@@ -8046,3 +8046,100 @@ fn a_trips_records_follow_its_folder_even_when_the_ledger_cant_be_written() {
     assert!(e.contains("couldn't update the ledger"), "{e}");
     assert!(!c.base_path("java").exists() && !c.cloud_cache_path("java").exists());
 }
+
+/// A clip moved out of a trip offline stays in the trip's baseline and cloud
+/// until the move replays, and read as one of the trip's clips freed here, still
+/// in the cloud: Move all refused for it, and bringing it back would have made a
+/// second copy.
+#[test]
+fn a_clip_moved_out_offline_is_not_counted_freed_in_the_trip_it_left() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping offline move out test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000, FIRST);
+    touch(
+        &card.with_file_name("GX010002.MP4"),
+        0xA2,
+        2_000,
+        FIRST + 60,
+    );
+    reel_core::import_window(&c, "bali", FIRST, FIRST + 60, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::sync_status(&c, "bali", true).expect("listing ok");
+    let mut c_off = c.clone();
+    c_off.remote = "reel_absent_remote_z:cloud".into();
+    let moved = c.lib.join("bali/jaeho/gopro/GX010001.MP4");
+    let r = reel_core::move_clips(&c_off, &[moved.display().to_string()], "java").unwrap();
+    assert!(!r.cloud_synced, "the cloud move is queued");
+
+    assert!(reel_core::cloud_clips(&c, "bali").unwrap().clips.is_empty());
+    reel_core::merge_trips(&c_off, "bali", "java").expect("Move all ok");
+    assert!(c.lib.join("java/jaeho/gopro/GX010002.MP4").is_file());
+}
+
+/// With the trip's baseline and cached listing lost, nothing but the ledger
+/// recorded its archived clip, and Move all went through and left it in the
+/// cloud under the old name.
+#[test]
+fn move_all_counts_archived_clips_only_the_ledger_records() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping lost records test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    let _ = fs::remove_file(c.base_path("bali"));
+    let _ = fs::remove_file(c.cloud_cache_path("bali"));
+    let card = d.path().join("other/card/DCIM/GX010002.MP4");
+    touch(&card, 0xA2, 2_000, FIRST + 60);
+    reel_core::import_window(&c, "bali", FIRST + 60, FIRST + 60, |_| {}).unwrap();
+
+    let e = reel_core::merge_trips(&c, "bali", "java").unwrap_err();
+    assert!(e.contains("1 of your clips only in the cloud"), "{e}");
+}
+
+/// Delete drops the trip's cached listing under the lock a listing holds across
+/// its fetch, so it waits out a listing in flight. The ledger and tombstones are
+/// written before that wait, so a quit during it doesn't lose them.
+#[test]
+fn delete_records_the_ledger_and_tombstones_before_it_waits_on_a_listing() {
+    let d = tempfile::tempdir().unwrap();
+    let card = d.path().join("card/DCIM");
+    let c = cfg(
+        &d.path().join("Videos"),
+        &d.path().join("state"),
+        Some(card.clone()),
+    );
+    touch(&card.join("DJI_0001.MP4"), 0xA1, 2_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    let cache = c.cloud_cache_path("bali");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, "").unwrap();
+
+    let listing = reel_core::store::listing_guard(&[&cache]);
+    let deleting = {
+        let c = c.clone();
+        std::thread::spawn(move || reel_core::delete_trip(&c, "bali").map(|_| ()))
+    };
+    let mut recorded = false;
+    for _ in 0..200 {
+        let ledger = Ledger::load(&c.ledger_path());
+        if ledger.rows.is_empty() && c.tombstones_path().is_file() {
+            recorded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cache.is_file(), "still waiting on the listing");
+    drop(listing);
+    deleting.join().unwrap().expect("delete ok");
+    assert!(
+        recorded,
+        "the ledger and tombstones were written before the wait"
+    );
+    assert!(!cache.exists());
+}

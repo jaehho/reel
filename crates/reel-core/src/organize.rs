@@ -747,19 +747,20 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
     let needs_cloud = is_shared(&old_dir);
 
     fs::rename(&old_dir, &new_dir).map_err(|e| format!("couldn't rename '{old}': {e}"))?;
-    // The baseline and cached listing follow the folder before anything below can
-    // return early (#84); their rows are trip-local, so each is a file rename.
-    crate::sync::rename_trip_records(cfg, old, new);
 
     // ledger: every row that named the old trip now names the new one.
-    Ledger::update(&cfg.ledger_path(), |l| {
+    let ledger = Ledger::update(&cfg.ledger_path(), |l| {
         for row in l.rows.iter_mut() {
             if row.trip == old {
                 row.trip = new.to_string();
             }
         }
     })
-    .map_err(|e| format!("renamed, but couldn't update the ledger: {e}"))?;
+    .map_err(|e| format!("renamed, but couldn't update the ledger: {e}"));
+    // The baseline and cached listing follow the folder even when the ledger
+    // can't (#84); their rows are trip-local, so each is a file rename.
+    crate::sync::rename_trip_records(cfg, old, new);
+    ledger?;
 
     // marks: repoint absolute paths from the old dir to the new one.
     let old_prefix = old_dir.display().to_string();
@@ -846,12 +847,23 @@ pub fn merge_trips(cfg: &Config, src: &str, dst: &str) -> Result<MoveResult, Str
         return Err(format!("'{src}' has no footage to merge"));
     }
     // Move carries only clips that are here; an archived one would stay in the
-    // cloud under the old name, with no trip left to show it or bring it back (#83).
-    let freed = crate::sync::cloud_clips(cfg, src)?
+    // cloud under the old name, with no trip left to show it or bring it back
+    // (#83). The ledger counts them too, for a trip whose sync records were lost.
+    let mut freed: std::collections::BTreeSet<String> = crate::sync::cloud_clips(cfg, src)?
         .clips
-        .iter()
+        .into_iter()
         .filter(|c| c.item.mine)
-        .count();
+        .map(|c| c.item.rel)
+        .collect();
+    freed.extend(
+        Ledger::load(&cfg.ledger_path())
+            .rows
+            .iter()
+            .filter(|r| r.trip == src)
+            .map(|r| row_rel(&r.person, &r.camera, &r.base))
+            .filter(|rel| !src_dir.join(rel).exists()),
+    );
+    let freed = freed.len();
     if freed > 0 {
         return Err(format!(
             "'{src}' has {freed} of your clips only in the cloud, which Move all can't \

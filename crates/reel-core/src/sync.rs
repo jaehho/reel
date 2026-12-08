@@ -235,13 +235,16 @@ fn classify(user: &str, l: &FileSet, b: &FileSet, r: &FileSet, skip: &HashSet<St
     d
 }
 
-/// Rels of this trip's queued moves, to skip while classifying.
+/// Rels of this trip's queued moves, into it or out of it, to skip while
+/// classifying: a clip moved out offline stays in this trip's baseline and cloud
+/// until the move replays, and read as freed here, still in the cloud.
 fn pending_move_rels(pending: &Pending, trip: &str) -> HashSet<String> {
     pending
         .rows
         .iter()
         .filter_map(|(_, o)| match o {
             PendingOp::Move { to, .. } if to == trip => o.dest_rel().map(str::to_string),
+            PendingOp::Move { from, rel, .. } if from == trip => Some(rel.clone()),
             _ => None,
         })
         .collect()
@@ -499,15 +502,15 @@ fn cloud_only_items(
     ledger: &Ledger,
     archived: bool,
 ) -> Vec<SyncItem> {
+    let skip = pending_move_rels(pending, trip);
     if c.checked.is_some() && !is_migrating(pending, trip) {
-        let skip = pending_move_rels(pending, trip);
         return classify(&cfg.user, l, b, &c.files, &skip).cloud_only;
     }
     if !b.files.is_empty() {
         return b
             .files
             .iter()
-            .filter(|(rel, _)| !l.contains(rel))
+            .filter(|(rel, _)| !l.contains(rel) && !skip.contains(*rel))
             .map(|(rel, &size)| item(rel, size, person_of(rel) == cfg.user))
             .collect();
     }
