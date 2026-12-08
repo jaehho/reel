@@ -7634,3 +7634,96 @@ fn a_photos_proxy_moves_and_goes_with_it_and_spares_its_live_videos() {
         "the Live Photo's video kept its own"
     );
 }
+
+/// A friend's clip, pulled from the cloud, has no ledger row on this computer, so
+/// once archived its tile had no poster to show and no capture time (#66).
+/// Archive now keeps both for it, under the id Review gave its poster.
+#[test]
+fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
+    if !have_rclone() || !have_ffmpeg() {
+        eprintln!("rclone or ffmpeg not found; skipping friend's poster test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    // A clip of Mina's, as a Pull leaves it: in the trip, the cloud and the baseline.
+    let rel = "mina/dji/DJI_0009.MP4";
+    let theirs = c.lib.join("bali").join(rel);
+    fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=15:duration=2")
+        .args(["-pix_fmt", "yuv420p", "-f", "mp4"])
+        .arg(&theirs)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(made, "ffmpeg should synth a test clip");
+    let shot = FIRST + 600;
+    File::options()
+        .write(true)
+        .open(&theirs)
+        .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(shot as u64)))
+        .unwrap();
+    let up = cloud.join("bali").join(rel);
+    fs::create_dir_all(up.parent().unwrap()).unwrap();
+    fs::copy(&theirs, &up).unwrap();
+    let size = fs::metadata(&theirs).unwrap().len();
+    reel_core::store::FileSet::update(&c.base_path("bali"), |b| b.insert(rel, size)).unwrap();
+
+    // A proxy Review built is no clip to keep a poster of.
+    touch(
+        &c.lib.join("bali/.proxies/mina__dji__DJI_0009.mp4"),
+        0xC0,
+        1000,
+        FIRST,
+    );
+    let reviewed = reel_core::review_playlist(&c, "bali").unwrap();
+    let shown_as = reviewed
+        .clips
+        .iter()
+        .find(|k| k.master == theirs.display().to_string())
+        .map(|k| k.fileid.clone())
+        .expect("Review shows Mina's clip");
+
+    let mut posters = 0;
+    reel_core::commit_archive(&c, "bali", |p| {
+        if p.phase == reel_core::model::ArchivePhase::Posters {
+            posters = p.total;
+        }
+    })
+    .expect("archive ok");
+    assert_eq!(posters, 2, "a poster each for your clip and Mina's");
+    // A second archive, refused for a photo not yet shared, finds nothing of
+    // Mina's on disk, and keeps what the first recorded of her clip.
+    touch(
+        &c.lib.join("bali/jaeho/phone/IMG_0001.JPG"),
+        0xD0,
+        1000,
+        FIRST,
+    );
+    let _ = reel_core::commit_archive(&c, "bali", |_| {});
+    let clips = reel_core::cloud_clips(&c, "bali").unwrap().clips;
+    let kept = clips
+        .iter()
+        .find(|k| k.item.rel == rel)
+        .expect("Mina's clip is listed");
+    assert_eq!(kept.captured, Some(shot));
+    assert_eq!(
+        kept.fileid.as_deref(),
+        Some(shown_as.as_str()),
+        "under Review's id"
+    );
+    assert!(
+        reel_core::thumbs::poster_path(&c, &shown_as).is_file(),
+        "its poster was kept"
+    );
+    // The record is no footage of the trip's, so it doesn't keep a merge's source
+    // from folding away once the photo still here has moved.
+    make_trip(&c.lib, "java");
+    reel_core::merge_trips(&c, "bali", "java").expect("merge ok");
+    assert!(!c.lib.join("bali").exists(), "bali folded into java");
+}

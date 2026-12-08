@@ -6,6 +6,35 @@ use crate::config::Config;
 use crate::media::is_photo;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long one poster's ffmpegs may run, all attempts together. A poster is one
+/// frame; an ffmpeg still running after this is stuck (a hung read, a decoder spinning), and archive
+/// waits on each poster before it frees anything, in a dialog that can't be
+/// dismissed meanwhile (#67).
+const POSTER_LIMIT: Duration = Duration::from_secs(30);
+
+/// Run `cmd` to its end, or kill it once it has run for `limit`. Whether it ran
+/// to its end and succeeded.
+fn finished_within(cmd: &mut Command, limit: Duration) -> bool {
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                // Reaped apart: a process stuck in a kernel read dies only once
+                // the read returns, and the caller shouldn't wait for that.
+                let _ = child.kill();
+                std::thread::spawn(move || child.wait());
+                return false;
+            }
+        }
+    }
+}
 
 /// Cache path for a clip's poster, keyed by its stable content id.
 pub fn poster_path(cfg: &Config, fileid: &str) -> PathBuf {
@@ -48,15 +77,19 @@ pub fn ensure_poster(cfg: &Config, clip: &Path, fileid: &str) -> Option<PathBuf>
     // cache key is a content id that never changes. Two concurrent `thumb` calls
     // for one fileid — the UI runs three at a time plus an unqueued fourth from the
     // player — could also interleave on a single output path.
+    let deadline = Instant::now() + POSTER_LIMIT;
     for seek in attempts {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
         let tmp = crate::store::temp_sibling_keep_ext(&out);
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-y", "-loglevel", "error"]);
         if let Some(s) = seek {
             cmd.args(["-ss", s]);
         }
-        let ok = cmd
-            .arg("-i")
+        cmd.arg("-i")
             .arg(clip)
             .args([
                 "-frames:v",
@@ -70,11 +103,11 @@ pub fn ensure_poster(cfg: &Config, clip: &Path, fileid: &str) -> Option<PathBuf>
             ])
             .arg(&tmp)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok && nonempty_file(&tmp) && std::fs::rename(&tmp, &out).is_ok() {
+            .stderr(Stdio::null());
+        if finished_within(&mut cmd, left)
+            && nonempty_file(&tmp)
+            && std::fs::rename(&tmp, &out).is_ok()
+        {
             return Some(out);
         }
         let _ = std::fs::remove_file(&tmp);
@@ -116,7 +149,7 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::*;
 
     #[test]
     fn base64_matches_known_vectors() {
@@ -127,5 +160,20 @@ mod tests {
         assert_eq!(base64(b"foob"), "Zm9vYg==");
         assert_eq!(base64(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn a_stuck_command_is_stopped_at_its_limit() {
+        let started = Instant::now();
+        let stuck = finished_within(Command::new("sleep").arg("10"), Duration::from_millis(200));
+        assert!(!stuck && started.elapsed() < Duration::from_secs(2));
+        assert!(finished_within(
+            &mut Command::new("true"),
+            Duration::from_secs(5)
+        ));
+        assert!(!finished_within(
+            &mut Command::new("false"),
+            Duration::from_secs(5)
+        ));
     }
 }

@@ -157,7 +157,8 @@ pub struct SyncItem {
 pub struct CloudClip {
     #[serde(flatten)]
     pub item: SyncItem,
-    /// Content id, which keys the clip's cached poster.
+    /// The id the clip's cached poster is under: its content id, or for a clip
+    /// this computer never imported, the one Review gave it (see `archive`).
     pub fileid: Option<String>,
     /// Capture time, unix seconds.
     pub captured: Option<i64>,

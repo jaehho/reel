@@ -482,7 +482,7 @@ fn cloud_only_items(
 /// an archived trip's footage can be looked through with nothing coming back down
 /// (#17): the content id keys the poster cache, which outlives the footage, and
 /// the capture time orders the clips. A clip this computer never imported (a
-/// friend's) has neither. Network-free, like `brief`.
+/// friend's) takes both from what archive kept of it. Network-free, like `brief`.
 pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<CloudClips, String> {
     if !valid_trip(trip) {
         return Err(format!("not a trip name: {trip:?}"));
@@ -508,13 +508,18 @@ pub fn cloud_clips(cfg: &Config, trip: &str) -> Result<CloudClips, String> {
         .filter(|r| r.trip == trip)
         .map(|r| (row_rel(&r.person, &r.camera, &r.base), r))
         .collect();
+    let kept = crate::archive::kept_posters(&dir);
     let mut clips: Vec<CloudClip> = items
         .into_iter()
         .map(|item| {
-            let row = rows.get(&item.rel);
+            let (fileid, captured) = match (rows.get(&item.rel), kept.get(&item.rel)) {
+                (Some(r), _) => (Some(r.id.clone()), r.captured.parse().ok()),
+                (None, Some((id, at))) => (Some(id.clone()), Some(*at)),
+                (None, None) => (None, None),
+            };
             CloudClip {
-                fileid: row.map(|r| r.id.clone()),
-                captured: row.and_then(|r| r.captured.parse().ok()).filter(|&t| t > 0),
+                fileid,
+                captured: captured.filter(|&t| t > 0),
                 item,
             }
         })
