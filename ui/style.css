@@ -2134,9 +2134,10 @@ body.organizing {
   overflow-y: auto;
   overflow-x: hidden;
   /* keyboard focus uses scrollIntoView; leave room so a focused cell never lands
-     flush under a row header (top) or the footer (bottom) — its outline and the
-     trip's name stay visible */
-  scroll-padding: 54px 0 18px;
+     flush under a row header (top) or under the sticky "+ New trip" lane at the
+     bottom (about 46px, plus the board's gap) — its outline and the trip's name
+     stay visible */
+  scroll-padding: 54px 0 72px;
 }
 .org-lane {
   flex: none;
