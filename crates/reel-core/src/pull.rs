@@ -81,6 +81,7 @@ pub fn pull_person(
         return Err(format!("invalid trip name: {trip:?}"));
     }
     let _claim = crate::busy::share(cfg, &[trip], "Pull")?;
+    let _stoppable = crate::cancel::Stoppable::enter();
     if !valid_person(person) {
         return Err(format!("invalid person: {person:?}"));
     }

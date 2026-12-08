@@ -786,20 +786,15 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
     // footage lives under the new one.
     let _ = Pending::update(&cfg.pending_path(), |p| retarget_pending(p, old, new));
 
-    // cloud: move only YOUR subtree `<old>/<user>` → `<new>/<user>`, so a rename
-    // never drags other contributors' footage with it. Offline, queue it.
+    // cloud: move the trip's folder, so its shares and friends' footage follow
+    // (`move_trip_folder`). Offline, queue it.
     let mut cloud_synced = true;
     if needs_cloud {
-        let remote = cfg.remote.trim_end_matches('/');
-        // Without a usable user this moves `<old>/` wholesale — every
-        // contributor's footage, which is exactly what scoping exists to prevent.
-        let me = cfg.user_scope()?;
+        // When `<new>` is already in the cloud only `<old>/<you>` moves, which
+        // takes a usable user; refuse before anything moves rather than queue it.
+        cfg.user_scope()?;
         cloud_synced = rclone::remote_ok(&cfg.remote).is_ok()
-            && rclone::move_path(
-                &format!("{remote}/{old}/{me}"),
-                &format!("{remote}/{new}/{me}"),
-            )
-            .unwrap_or(false);
+            && crate::sync::move_trip_folder(cfg, old, new).unwrap_or(false);
         if !cloud_synced {
             // Couldn't move your cloud folder now — offline, OR the move failed.
             // Queue the rename so a later sync replays it, and DON'T leave the trip

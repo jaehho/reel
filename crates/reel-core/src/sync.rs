@@ -270,7 +270,7 @@ fn is_migrating(pending: &Pending, trip: &str) -> bool {
 /// folder then offers those copies, the only ones, as leftovers to delete.
 pub(crate) fn require_cloud_root(cfg: &Config, trip: &str) -> Result<(), String> {
     let shared_before = !FileSet::load(&cfg.base_path(trip)).files.is_empty();
-    if !shared_before || rclone::folder_exists(cfg.remote.trim_end_matches('/'))? {
+    if !shared_before || rclone::exists(cfg.remote.trim_end_matches('/'))? {
         return Ok(());
     }
     Err(format!(
@@ -446,6 +446,8 @@ pub(crate) fn rename_trip_records(cfg: &Config, old: &str, new: &str) {
     let (from, to) = (cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
     let _listing = crate::store::listing_guard(&[&from, &to]);
     let _ = std::fs::rename(from, to);
+    // A rename takes the cloud folder's shares with it (#87).
+    let _ = std::fs::rename(cfg.share_cache_path(old), cfg.share_cache_path(new));
 }
 
 /// Edit `trip`'s baseline as [`FileSet::update`] does, unless the trip went while
@@ -660,24 +662,65 @@ pub fn brief(
     }
 }
 
+/// Move a renamed trip's cloud folder `<old>` to `<new>`: the whole folder, so
+/// its shares and friends' footage follow it, since Nextcloud keys a share to
+/// the folder's file id and a server-side move keeps it (#87). When `<new>` is
+/// already in the cloud a move would merge file by file and leave the shares on
+/// `<old>`, so then only your own `<old>/<you>` moves.
+pub(crate) fn move_trip_folder(cfg: &Config, old: &str, new: &str) -> Result<bool, String> {
+    let remote = cfg.remote.trim_end_matches('/');
+    let me = cfg.user_scope()?;
+    let (from, to) = (format!("{remote}/{old}"), format!("{remote}/{new}"));
+    if rclone::exists(&to)? {
+        return rclone::move_path(&format!("{from}/{me}"), &format!("{to}/{me}"));
+    }
+    rclone::move_path(&from, &to)
+}
+
 /// Replay one owed cloud op, returning whether it landed (a failure keeps it
 /// queued). The baseline self-heals on the next `sync_status` refresh, so replay
 /// only needs to touch the cloud.
 fn replay(cfg: &Config, op: &PendingOp) -> bool {
     let remote = cfg.remote.trim_end_matches('/');
-    match op {
+    let done = match op {
         PendingOp::Move { from, to, rel, .. } => rclone::move_path(
             &format!("{remote}/{from}/{rel}"),
             &format!("{remote}/{to}/{}", op.dest_rel().unwrap_or(rel)),
         )
         .unwrap_or(false),
-        PendingOp::Rename { old, new } => rclone::move_path(
-            &format!("{remote}/{old}/{}", cfg.user),
-            &format!("{remote}/{new}/{}", cfg.user),
-        )
-        .unwrap_or(false),
+        PendingOp::Rename { old, new } => move_trip_folder(cfg, old, new).unwrap_or(false),
         PendingOp::Purge { trip } => {
             rclone::purge(&format!("{remote}/{trip}/{}", cfg.user)).unwrap_or(false)
+        }
+    };
+    done || (!crate::cancel::stops_here() && already_landed(cfg, op))
+}
+
+/// Whether a queued op's change is in the cloud though its call failed, as when
+/// a timeout or a stop cut the call off after the server acted. Its source then
+/// is gone, so the op would fail every replay and stay queued for good.
+fn already_landed(cfg: &Config, op: &PendingOp) -> bool {
+    let remote = cfg.remote.trim_end_matches('/');
+    let moved = |from: String, to: String| {
+        matches!(
+            (rclone::exists(&from), rclone::exists(&to)),
+            (Ok(false), Ok(true))
+        )
+    };
+    match op {
+        PendingOp::Move { from, to, rel, .. } => moved(
+            format!("{remote}/{from}/{rel}"),
+            format!("{remote}/{to}/{}", op.dest_rel().unwrap_or(rel)),
+        ),
+        PendingOp::Rename { old, new } => moved(
+            format!("{remote}/{old}/{}", cfg.user),
+            format!("{remote}/{new}/{}", cfg.user),
+        ),
+        PendingOp::Purge { trip } => {
+            matches!(
+                rclone::exists(&format!("{remote}/{trip}/{}", cfg.user)),
+                Ok(false)
+            )
         }
     }
 }
@@ -695,6 +738,7 @@ pub fn reconcile(
         return Err(format!("invalid trip name: {trip:?}"));
     }
     let _claim = crate::busy::share(cfg, &[trip], "Sync")?;
+    let _stoppable = crate::cancel::Stoppable::enter();
     // A trip deleted or renamed after a sweep listed it: a Pull would make it again.
     if !cfg.has_trip(trip) {
         return Err(format!("no such trip: {trip}"));
@@ -856,6 +900,7 @@ pub fn reconcile(
 /// reach it.
 pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<SyncResult, String> {
     crate::cancel::reset_stop(); // the sweep is one user action (#56)
+    let _stoppable = crate::cancel::Stoppable::enter();
     rclone::remote_ok(&cfg.remote)?;
 
     // 1) flush the whole owed-op queue (covers orphaned purges).
@@ -967,6 +1012,7 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
 /// `Check` progress so the plan dialog can show where it is. The Go button then
 /// runs the sweep, which re-checks and transfers what is still owed.
 pub fn plan_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<SyncPlan, String> {
+    let _stoppable = crate::cancel::Stoppable::enter();
     rclone::remote_ok(&cfg.remote)?;
     let mut plan = SyncPlan {
         replay: Pending::load(&cfg.pending_path()).rows.len(),

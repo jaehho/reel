@@ -5698,41 +5698,169 @@ fn offline_delete_surfaces_then_reconcile_cleans_zombie() {
     assert!(reel_core::sync_status(&c, "bali", true).unwrap().in_sync);
 }
 
+/// A rename moves the trip's whole cloud folder, so the people it's shared with
+/// keep it, friends' footage included (#87): Nextcloud keys a share to the
+/// folder's file id, which a server-side move keeps (checked on the owner's
+/// server). Moving only your subfolder left them a folder without your footage.
 #[test]
-fn rename_moves_only_your_pool_subtree() {
+fn rename_moves_the_trips_whole_cloud_folder() {
     if !have_rclone() {
         return;
     }
     let d = tempfile::tempdir().unwrap();
     let (_lib, cloud, c, _trip) = sync_env(d.path());
     reel_core::push_trip(&c, "bali", |_| {}).expect("push");
-    // a friend's footage sits in the cloud under the old name — not ours to move
     touch(
         &cloud.join("bali/alice/dji/DJI_0050.MP4"),
         7,
         100_000,
         1_700_000_600,
     );
+    fs::create_dir_all(c.share_cache_path("bali").parent().unwrap()).unwrap();
+    fs::write(c.share_cache_path("bali"), "7\talice\n").unwrap();
 
-    reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+    let r = reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+    assert!(r.cloud_synced);
+    assert!(cloud.join("sumatra/jaeho/dji/DJI_0001.MP4").is_file());
     assert!(
-        cloud.join("sumatra/jaeho/dji/DJI_0001.MP4").is_file(),
-        "your subtree moved to the new name"
+        cloud.join("sumatra/alice/dji/DJI_0050.MP4").is_file(),
+        "the friend's footage moves with the folder"
     );
     assert!(
-        !cloud.join("bali/jaeho").exists(),
-        "your old subtree is gone"
-    );
-    assert!(
-        cloud.join("bali/alice/dji/DJI_0050.MP4").is_file(),
-        "the friend's footage is left untouched"
-    );
-    assert!(
-        !cloud.join("sumatra/alice").exists(),
-        "the friend isn't dragged along"
+        !cloud.join("bali").exists(),
+        "nothing is left under the old name"
     );
     assert!(c.base_path("sumatra").exists());
     assert!(!c.base_path("bali").exists());
+    assert!(
+        c.share_cache_path("sumatra").is_file() && !c.share_cache_path("bali").exists(),
+        "the shares the folder took along are cached under its new name"
+    );
+}
+
+/// A rename onto a name the cloud already holds can't keep the folder whole: a
+/// move into an existing folder merges file by file. Only your subfolder moves,
+/// and what others have there stays.
+#[test]
+fn rename_onto_a_name_the_cloud_holds_moves_only_your_folder() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (_lib, cloud, c, _trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    touch(&cloud.join("bali/alice/dji/DJI_0050.MP4"), 7, 100_000, 1);
+    touch(&cloud.join("sumatra/bob/dji/DJI_0090.MP4"), 8, 100_000, 1);
+
+    reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+    assert!(cloud.join("sumatra/jaeho/dji/DJI_0001.MP4").is_file());
+    assert!(cloud.join("sumatra/bob/dji/DJI_0090.MP4").is_file());
+    assert!(cloud.join("bali/alice/dji/DJI_0050.MP4").is_file());
+    assert!(!cloud.join("bali/jaeho").exists());
+}
+
+/// A cloud call cut off after the server acted (a timeout, a Stop) leaves its op
+/// queued though its change landed; its source is gone, so every replay failed
+/// and the op stayed queued for good. Replay now finds the change there.
+#[test]
+fn a_queued_op_whose_change_already_landed_leaves_the_queue() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let cloud = d.path().join("cloud");
+    let mut c = cfg(&lib, &d.path().join("state"), None);
+    c.remote = cloud.display().to_string();
+    make_trip(&lib, "java");
+    make_trip(&lib, "sumatra");
+    touch(
+        &cloud.join("java/jaeho/dji/DJI_0001.MP4"),
+        0x11,
+        1000,
+        FIRST,
+    );
+    touch(
+        &cloud.join("sumatra/jaeho/dji/DJI_0002.MP4"),
+        0x12,
+        1000,
+        FIRST,
+    );
+    let ops = [
+        reel_core::store::PendingOp::Move {
+            from: "bali".into(),
+            to: "java".into(),
+            rel: "jaeho/dji/DJI_0001.MP4".into(),
+            to_rel: None,
+        },
+        reel_core::store::PendingOp::Rename {
+            old: "lombok".into(),
+            new: "sumatra".into(),
+        },
+        reel_core::store::PendingOp::Purge {
+            trip: "flores".into(),
+        },
+    ];
+    reel_core::store::Pending::update(&c.pending_path(), |p| {
+        for op in ops {
+            p.push(FIRST, op);
+        }
+    })
+    .unwrap();
+
+    reel_core::reconcile_all(&c, |_| {}).unwrap();
+    assert_eq!(
+        reel_core::store::Pending::load(&c.pending_path())
+            .rows
+            .len(),
+        0,
+        "each op's change is already in the cloud"
+    );
+    assert!(cloud.join("java/jaeho/dji/DJI_0001.MP4").is_file());
+    assert!(cloud.join("sumatra/jaeho/dji/DJI_0002.MP4").is_file());
+}
+
+/// A queued move whose source is still there didn't land: it stays queued.
+#[test]
+fn a_queued_move_that_failed_stays_queued() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let cloud = d.path().join("cloud");
+    let mut c = cfg(&lib, &d.path().join("state"), None);
+    c.remote = cloud.display().to_string();
+    make_trip(&lib, "bali");
+    make_trip(&lib, "java");
+    // A different file already holds the destination name: --immutable refuses.
+    touch(
+        &cloud.join("bali/jaeho/dji/DJI_0001.MP4"),
+        0x11,
+        1000,
+        FIRST,
+    );
+    touch(
+        &cloud.join("java/jaeho/dji/DJI_0001.MP4"),
+        0x22,
+        2000,
+        FIRST,
+    );
+    let op = reel_core::store::PendingOp::Move {
+        from: "bali".into(),
+        to: "java".into(),
+        rel: "jaeho/dji/DJI_0001.MP4".into(),
+        to_rel: None,
+    };
+    reel_core::store::Pending::update(&c.pending_path(), |p| p.push(FIRST, op)).unwrap();
+    reel_core::reconcile_all(&c, |_| {}).unwrap();
+    assert_eq!(
+        reel_core::store::Pending::load(&c.pending_path())
+            .rows
+            .len(),
+        1
+    );
+    assert!(cloud.join("bali/jaeho/dji/DJI_0001.MP4").is_file());
 }
 
 #[test]
