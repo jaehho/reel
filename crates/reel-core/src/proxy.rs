@@ -42,6 +42,10 @@ const FF_BASE: &[&str] = &["-nostdin", "-hide_banner", "-loglevel", "error", "-y
 /// pays for the keyframes.
 const INTRA: &[&str] = &["-g", "1", "-bf", "0"];
 
+/// The long side of a video's review proxy: Review is laid out around it. An
+/// embedded raw preview shorter than this and than its photo is a thumbnail.
+const PROXY_SIDE: u32 = 720;
+
 /// Return a cached, webview-playable proxy for `master` in `trip`, building it if
 /// absent. Prefers remuxing a native proxy (fast) over transcoding the master.
 /// The master must live under the library (the path comes from the UI).
@@ -91,14 +95,24 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(parent).map_err(|e| format!("couldn't make proxy dir: {e}"))?;
     crate::store::sweep_stale_partials(parent);
     let tmp = crate::store::temp_sibling_keep_ext(out);
-    let made = (has_ext(master, RAW_EXT) && raw_preview(master, &tmp))
-        || Command::new("ffmpeg")
+    let render = || {
+        Command::new("ffmpeg")
             .args(FF_BASE)
             .arg(master)
             .args(["-frames:v", "1", "-q:v", PHOTO_QUALITY])
             .arg(&tmp)
             .status()
-            .is_ok_and(|s| s.success());
+            .is_ok_and(|s| s.success())
+    };
+    // A raw photo shows its camera's preview, unless that is only a thumbnail:
+    // then ffmpeg's rendering, dark as it is, and the thumbnail when ffmpeg
+    // can't read the raw at all, as with DJI's tiled DNGs.
+    let made = if has_ext(master, RAW_EXT) {
+        let enough = raw_preview_is_enough(master);
+        (enough && raw_preview(master, &tmp)) || render() || (!enough && raw_preview(master, &tmp))
+    } else {
+        render()
+    };
     if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
         return publish(&tmp, out, source);
     }
@@ -152,11 +166,35 @@ fn raw_preview(master: &Path, out: &Path) -> bool {
     extracted && std::fs::copy(&preview, out).is_ok()
 }
 
+/// Whether the preview embedded in the raw photo `master` is large enough to show
+/// it: as long as a video's proxy or as the photo itself. LibRaw's
+/// `raw-identify` reads both sizes; when it can't, the preview is tried as before.
+fn raw_preview_is_enough(master: &Path) -> bool {
+    let Ok(out) = Command::new("raw-identify")
+        .arg("-v")
+        .arg(master)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let long_side = |label: &str| {
+        let line = text.lines().find_map(|l| l.trim().strip_prefix(label))?;
+        let (w, h) = line.trim().split_once(" x ")?;
+        Some(w.trim().parse::<u32>().ok()?.max(h.trim().parse().ok()?))
+    };
+    match (long_side("Thumb size:"), long_side("Image size:")) {
+        (Some(preview), Some(photo)) => preview >= PROXY_SIDE.min(photo),
+        _ => true,
+    }
+}
+
 /// Give a built proxy its name once it is on disk, so a power cut can't leave an
-/// empty file there that every later call takes for a built one.
-/// Put the finished proxy `tmp` at `out` and record beside it `source`, the
-/// stamp its master had when the build began, so a master changed meanwhile
-/// reads as changed.
+/// empty file there that every later call takes for a built one, and record
+/// beside it `source`, the stamp its master had when the build began, so a
+/// master changed meanwhile reads as changed.
 fn publish(tmp: &Path, out: &Path, source: Option<String>) -> Result<PathBuf, String> {
     let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
     let f = std::fs::File::open(tmp).map_err(save)?;
@@ -220,7 +258,10 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if native.is_none() {
         cmd.args([
             "-vf",
-            "scale=w=720:h=720:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            &format!(
+                "scale=w={PROXY_SIDE}:h={PROXY_SIDE}:force_original_aspect_ratio=decrease:\
+                 force_divisible_by=2"
+            ),
         ]);
     }
     // No `-r` and no `-vsync`: frame count and rate have to come out identical to

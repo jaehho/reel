@@ -87,11 +87,18 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   camera embedded in it (LibRaw's `simple_dcraw -e`), the camera's own colours:
   ffmpeg can't read a DJI drone's tiled DNG and renders others dark. A DJI
   drone's preview is 960×720, so zooming in on one shows no more detail. A HEIC,
-  a HEIF, or a DNG with no preview goes through ffmpeg. A proxy older than its
-  master is made again, as after an edit saved over the master, and **Copy
-  again** drops the one made from the copy it mends. A file copied over a master
-  with an older file time kept (`cp -p`, `rsync -a`) still shows the old proxy
-  until you delete it from the trip's `.proxies/` folder.
+  a HEIF, or a DNG with no preview goes through ffmpeg, and so does a DNG whose
+  preview is only a thumbnail, shorter than a video's 720 px proxy and than the
+  photo, unless ffmpeg can't read it either. Each proxy records its master's
+  size and file time beside it (`<proxy>.src`) and is made again when either
+  changes, as after an edit saved over the master or a file copied over it with
+  an older time kept (`cp -p`, `rsync -a`); a clip's poster likewise stops using
+  its ledger id once the file's size differs from the one that id was made
+  from. **Copy again** drops the proxy made from the copy it mends. A DNG proxy
+  made before reel recorded these is made again once, since it was ffmpeg's dark
+  rendering; other proxies from then stay while no older than their masters.
+  A DNG preview stored already turned, with no orientation of its own, is
+  unchecked and could show turned twice.
 - [x] **2 — Cut**: marked ranges → `clips/`, lossless (one ffmpeg stream-copy per
   mark, `-ss/-to` before `-i`, primary v+a only), with live per-clip progress on
   the trip card. Re-runnable: `clips/` is brought in line with the marks as they

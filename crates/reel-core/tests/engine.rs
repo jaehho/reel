@@ -8031,6 +8031,179 @@ fn a_proxy_older_than_its_master_is_made_again() {
     );
 }
 
+enum Tiff {
+    Byte(Vec<u8>),
+    Ascii(&'static str),
+    Short(Vec<u16>),
+    Long(Vec<u32>),
+}
+
+/// One TIFF directory whose values too long to sit in an entry follow it,
+/// for a directory written at byte `at`.
+fn tiff_ifd(mut entries: Vec<(u16, Tiff)>, at: u32) -> Vec<u8> {
+    entries.sort_by_key(|e| e.0);
+    let size = 2 + entries.len() as u32 * 12 + 4;
+    let mut head = (entries.len() as u16).to_le_bytes().to_vec();
+    let mut data = Vec::new();
+    for (tag, value) in entries {
+        let (kind, count, mut bytes): (u16, usize, Vec<u8>) = match value {
+            Tiff::Byte(b) => (1, b.len(), b),
+            Tiff::Ascii(a) => (2, a.len() + 1, [a.as_bytes(), &[0]].concat()),
+            Tiff::Short(v) => (3, v.len(), v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+            Tiff::Long(v) => (4, v.len(), v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+        };
+        head.extend(tag.to_le_bytes());
+        head.extend(kind.to_le_bytes());
+        head.extend((count as u32).to_le_bytes());
+        if bytes.len() <= 4 {
+            bytes.resize(4, 0);
+            head.extend(bytes);
+        } else {
+            head.extend((at + size + data.len() as u32).to_le_bytes());
+            data.extend(bytes);
+            data.resize(data.len().next_multiple_of(2), 0);
+        }
+    }
+    head.extend(0u32.to_le_bytes());
+    head.extend(data);
+    head
+}
+
+/// A DNG as small as LibRaw and ffmpeg still read: its first directory is the
+/// camera's JPEG preview, where DJI and most cameras keep it, and its one
+/// SubIFD a blank 16-bit Bayer image of `photo`'s size, in one strip or, as
+/// DJI's drones write it, one tile, which ffmpeg can't read.
+fn tiny_dng(out: &Path, preview: &Path, photo: (u32, u32), tiled: bool) {
+    use Tiff::*;
+    let jpeg = fs::read(preview).unwrap();
+    let (pw, ph) = image_size(preview);
+    let raw = vec![0u8; (photo.0 * photo.1 * 2) as usize];
+    let jpeg_at = 8;
+    let raw_at = jpeg_at + jpeg.len().next_multiple_of(2) as u32;
+    let first_at = raw_at + raw.len() as u32;
+    let first = |sub_at: u32| {
+        let entries = vec![
+            (254, Long(vec![1])),
+            (256, Long(vec![pw])),
+            (257, Long(vec![ph])),
+            (258, Short(vec![8, 8, 8])),
+            (259, Short(vec![7])),
+            (262, Short(vec![6])),
+            (273, Long(vec![jpeg_at])),
+            (277, Short(vec![3])),
+            (278, Long(vec![ph])),
+            (279, Long(vec![jpeg.len() as u32])),
+            (330, Long(vec![sub_at])),
+            (50706, Byte(vec![1, 4, 0, 0])),
+            (50708, Ascii("Reel Fixture")),
+        ];
+        tiff_ifd(entries, first_at)
+    };
+    let sub_at = first_at + first(0).len() as u32;
+    let mut sub = vec![
+        (254, Long(vec![0])),
+        (256, Long(vec![photo.0])),
+        (257, Long(vec![photo.1])),
+        (258, Short(vec![16])),
+        (259, Short(vec![1])),
+        (262, Short(vec![32803])),
+        (277, Short(vec![1])),
+        (33421, Short(vec![2, 2])),
+        (33422, Byte(vec![0, 1, 1, 2])),
+    ];
+    let (offset, length) = (raw_at, raw.len() as u32);
+    sub.extend(if tiled {
+        vec![
+            (322, Long(vec![photo.0])),
+            (323, Long(vec![photo.1])),
+            (324, Long(vec![offset])),
+            (325, Long(vec![length])),
+        ]
+    } else {
+        vec![
+            (273, Long(vec![offset])),
+            (278, Long(vec![photo.1])),
+            (279, Long(vec![length])),
+        ]
+    });
+    let mut file = b"II*\0".to_vec();
+    file.extend(first_at.to_le_bytes());
+    file.extend(&jpeg);
+    file.resize(raw_at as usize, 0);
+    file.extend(raw);
+    file.extend(first(sub_at));
+    file.extend(tiff_ifd(sub, sub_at));
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    fs::write(out, file).unwrap();
+}
+
+fn image_size(image: &Path) -> (u32, u32) {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=width,height"])
+        .args(["-of", "csv=p=0"])
+        .arg(image)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (w, h) = text.trim().split_once(',').expect("an image");
+    (w.parse().unwrap(), h.parse().unwrap())
+}
+
+/// A DNG shows its camera's preview, unless that is only a thumbnail, shorter
+/// than a video's proxy and than the photo; then ffmpeg's rendering of the raw,
+/// and the thumbnail after all when ffmpeg can't read it (#85).
+#[test]
+fn a_dng_shows_its_cameras_preview_unless_that_is_a_thumbnail() {
+    let libraw = std::process::Command::new("raw-identify").output().is_ok();
+    if !have_ffmpeg() || !libraw {
+        eprintln!("ffmpeg or LibRaw not found; skipping DNG preview test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let trip = make_trip(&lib, "trip");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let preview = |w: u32, h: u32| {
+        let out = d.path().join(format!("preview-{w}.jpg"));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size={w}x{h}:rate=1"))
+            .args(["-frames:v", "1"])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        out
+    };
+    let shown = |name: &str, preview: &Path, photo: (u32, u32), tiled: bool| {
+        let dng = trip.join("jaeho/drone").join(name);
+        tiny_dng(&dng, preview, photo, tiled);
+        image_size(&reel_core::ensure_proxy(&c, "trip", &dng).expect("a photo proxy"))
+    };
+
+    let (large, small) = (preview(800, 600), preview(160, 120));
+    assert_eq!(
+        shown("DJI_0001.DNG", &large, (1024, 768), false),
+        (800, 600),
+        "a preview as long as a video's proxy, though shorter than its photo"
+    );
+    assert_eq!(
+        shown("DJI_0002.DNG", &small, (64, 48), false),
+        (160, 120),
+        "a preview longer than its photo"
+    );
+    assert_eq!(
+        shown("DJI_0003.DNG", &small, (800, 600), false),
+        (800, 600),
+        "a thumbnail gives way to ffmpeg's rendering"
+    );
+    assert_eq!(
+        shown("DJI_0004.DNG", &small, (800, 608), true),
+        (160, 120),
+        "unless ffmpeg can't read the raw"
+    );
+}
+
 /// Share tells your file from the cloud's by content id, made from a file's first
 /// and last 4 MiB. The cloud's is read in two ranged reads, the second only for a
 /// file past 4 MiB, so the sizes here are an empty file, the head read alone, the
