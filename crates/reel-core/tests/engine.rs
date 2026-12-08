@@ -7781,6 +7781,10 @@ fn a_listing_in_flight_writes_nothing_under_a_name_its_trip_left(rename: bool) {
         "no baseline under the old name"
     );
     assert!(!cache.exists(), "no cached listing under the old name");
+    // Nor a listing begun after the folder went, as a Sync of every trip does
+    // from the trip list it took first.
+    let _ = reel_core::sync_status(&c, "bali", true);
+    assert!(!c.base_path("bali").exists() && !cache.exists());
     if rename {
         let base = reel_core::store::FileSet::load(&c.base_path("java"));
         assert_eq!(base.get(rel), Some(sz as u64), "the baseline went with it");
