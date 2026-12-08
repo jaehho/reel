@@ -648,8 +648,10 @@ fn sync_cloud_moves(cfg: &Config, plans: &[&Plan], dest: &str, any_cloud: bool) 
     if !any_cloud {
         return true;
     }
-    if rclone::remote_ok(&cfg.remote).is_err() {
-        return false; // offline / misconfigured — can't prove the cloud followed
+    // Offline or misconfigured: can't prove the cloud followed. A failed move
+    // makes its destination's folders, so none runs under a missing root.
+    if rclone::remote_ok(&cfg.remote).is_err() || crate::sync::require_cloud_root(cfg).is_err() {
+        return false;
     }
     let remote = cfg.remote.trim_end_matches('/');
     let mut ok = true;
@@ -794,6 +796,7 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
         // takes a usable user; refuse before anything moves rather than queue it.
         cfg.user_scope()?;
         cloud_synced = rclone::remote_ok(&cfg.remote).is_ok()
+            && crate::sync::require_cloud_root(cfg).is_ok()
             && crate::sync::move_trip_folder(cfg, old, new).unwrap_or(false);
         if !cloud_synced {
             // Couldn't move your cloud folder now — offline, OR the move failed.

@@ -296,6 +296,15 @@ pub struct SyncPlan {
     pub trips: Vec<SyncPlanTrip>,
     /// Trips whose cloud check couldn't reach the remote (nothing planned there).
     pub offline: Vec<String>,
+    /// Trips whose cloud check failed or was refused, with why (nothing planned there).
+    pub failed: Vec<SyncPlanFailure>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPlanFailure {
+    pub trip: String,
+    pub why: String,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]

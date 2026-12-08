@@ -248,7 +248,8 @@ pub fn push_trip(
         ));
     }
     rclone::remote_ok(&cfg.remote)?;
-    crate::sync::require_cloud_root(cfg, trip)?;
+    crate::sync::require_cloud_root(cfg)?;
+    crate::sync::require_trip_footage_now(cfg, trip)?;
     let me = cfg.user_scope()?;
     let dest = format!("{}/{}/{}", cfg.remote.trim_end_matches('/'), trip, me);
 

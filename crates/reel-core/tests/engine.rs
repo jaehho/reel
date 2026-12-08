@@ -8473,60 +8473,172 @@ fn delete_records_the_ledger_and_tombstones_before_it_waits_on_a_listing() {
     assert!(!cache.exists());
 }
 
-/// A cloud root that isn't there at all is `REEL_REMOTE` naming the wrong place,
-/// not a cloud that lost every clip: read as empty, a sync forgot the cloud copy
-/// of every freed clip and Share uploaded into a new folder.
-#[test]
-fn a_missing_cloud_root_is_refused_once_the_trip_was_shared() {
-    if !have_rclone() {
-        return;
-    }
-    let d = tempfile::tempdir().unwrap();
-    let (_lib, _cloud, mut c, trip) = sync_env(d.path());
+/// A trip shared and listed against the right cloud, with one clip freed here
+/// and only in the cloud. Returns the config, the trip and the baseline and
+/// cached listing as files, to compare after an op under a wrong cloud.
+fn shared_with_a_freed_clip(d: &Path) -> (Config, PathBuf, Vec<u8>, Vec<u8>) {
+    let (_lib, cloud, c, trip) = sync_env(d);
     reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    touch(
+        &cloud.join("bali/jaeho/gopro/GX010001.MP4"),
+        9,
+        3_000_000,
+        1,
+    );
     let mut b = reel_core::store::FileSet::load(&c.base_path("bali"));
-    b.insert("jaeho/gopro/GX010001.MP4", 3_000_000); // freed here, only in the cloud
+    b.insert("jaeho/gopro/GX010001.MP4", 3_000_000);
     b.save(&c.base_path("bali")).unwrap();
     reel_core::sync_status(&c, "bali", true).expect("list the right cloud");
-    let base_before = fs::read(c.base_path("bali")).unwrap();
-    let cache_before = fs::read(c.cloud_cache_path("bali")).unwrap();
+    let base = fs::read(c.base_path("bali")).unwrap();
+    assert!(String::from_utf8_lossy(&base).contains("GX010001"));
+    let cache = fs::read(c.cloud_cache_path("bali")).unwrap();
+    (c, trip, base, cache)
+}
 
-    let wrong = d.path().join("Reels");
-    c.remote = wrong.display().to_string();
-    let err = reel_core::sync_status(&c, "bali", true).expect_err("a missing root");
-    assert!(err.contains("isn't there"), "{err}");
-    let every_leg = reel_core::SyncActions {
+fn every_leg() -> reel_core::SyncActions {
+    reel_core::SyncActions {
         push: true,
         pull: true,
         push_deletions: true,
         restore_cloud: true,
-    };
+    }
+}
+
+/// A cloud folder that isn't there at all is `REEL_REMOTE` naming the wrong
+/// place, not a cloud that lost every clip: read as empty, a sync forgot the
+/// cloud copy of every freed clip, and Share uploaded into a new folder.
+#[test]
+fn a_cloud_folder_that_isnt_there_is_refused_once_trips_were_shared() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (mut c, trip, base, cache) = shared_with_a_freed_clip(d.path());
+    let wrong = d.path().join("Reels");
+    c.remote = wrong.display().to_string();
+
+    let err = reel_core::sync_status(&c, "bali", true).expect_err("a refresh");
+    assert!(err.contains("holds none of the footage"), "{err}");
+    let err = reel_core::reconcile(&c, "bali", every_leg(), |_| {}).expect_err("a sync");
+    assert!(err.contains("isn't there"), "{err}");
     assert!(
-        reel_core::reconcile(&c, "bali", every_leg, |_| {}).is_err(),
-        "Sync refuses too"
+        reel_core::reconcile_all(&c, |_| {}).is_err(),
+        "a sync of every trip"
     );
+    assert!(reel_core::plan_all(&c, |_| {}).is_err(), "its plan");
     touch(
         &trip.join("jaeho/dji/DJI_0002.MP4"),
         2,
         1_000_000,
         1_700_000_100,
     );
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err(), "a Share");
+    // A trip never shared can't make the folder either while others were shared:
+    // its first Share would hide the mistake from every other trip.
+    let fresh = make_trip(&c.lib, "aaa");
+    touch(&fresh.join("jaeho/dji/DJI_0100.MP4"), 3, 1_000_000, 1);
     assert!(
-        reel_core::push_trip(&c, "bali", |_| {}).is_err(),
-        "and Share"
+        reel_core::push_trip(&c, "aaa", |_| {}).is_err(),
+        "a first Share"
     );
+    let r = reel_core::rename_trip(&c, "bali", "sumatra").expect("a rename is local first");
+    assert!(!r.cloud_synced, "its cloud move waits in the queue");
 
-    assert!(!wrong.exists(), "nothing was uploaded into a new folder");
+    assert!(
+        !wrong.exists(),
+        "nothing made a folder under the wrong name"
+    );
     assert_eq!(
-        fs::read(c.base_path("bali")).unwrap(),
-        base_before,
+        fs::read(c.base_path("sumatra")).unwrap(),
+        base,
         "the baseline keeps the freed clip"
     );
     assert_eq!(
-        fs::read(c.cloud_cache_path("bali")).unwrap(),
-        cache_before,
+        fs::read(c.cloud_cache_path("sumatra")).unwrap(),
+        cache,
         "the cached listing stands"
     );
+}
+
+/// Once a folder under the wrong name exists (made by an older reel, or by
+/// hand), the trip's own check still holds: its folder there has none of the
+/// footage this computer last saw.
+#[test]
+fn a_wrong_cloud_folder_that_exists_still_holds_none_of_the_trips_footage() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (mut c, _trip, base, cache) = shared_with_a_freed_clip(d.path());
+    let wrong = d.path().join("Reels");
+    touch(&wrong.join("aaa/jaeho/dji/DJI_0100.MP4"), 3, 1_000_000, 1);
+    fs::create_dir_all(wrong.join("bali/jaeho/dji")).unwrap(); // a failed move's folders
+    c.remote = wrong.display().to_string();
+
+    let err = reel_core::reconcile(&c, "bali", every_leg(), |_| {}).expect_err("a sync");
+    assert!(err.contains("holds none of the footage"), "{err}");
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err(), "a Share");
+    let plan = reel_core::plan_all(&c, |_| {}).expect("the plan runs");
+    assert!(
+        plan.failed
+            .iter()
+            .any(|f| f.trip == "bali" && f.why.contains("holds none")),
+        "and says why it skipped the trip, not that the cloud was unreachable"
+    );
+    assert!(!plan.offline.contains(&"bali".to_string()));
+    assert!(
+        !wrong.join("bali/jaeho/dji/DJI_0001.MP4").exists(),
+        "nothing uploaded"
+    );
+    assert_eq!(fs::read(c.base_path("bali")).unwrap(), base);
+    assert_eq!(fs::read(c.cloud_cache_path("bali")).unwrap(), cache);
+}
+
+/// A trip shared before baselines were kept has only its share flag to say its
+/// footage is in the cloud. Without the check its first refresh under a wrong
+/// cloud wrote an empty baseline, which then read its archived clips as
+/// leftovers to delete once the cloud was right again.
+#[test]
+fn a_trip_shared_before_baselines_were_kept_is_refused_too() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (_lib, cloud, mut c, trip) = sync_env(d.path());
+    fs::write(trip.join(".reel"), "reel project\nshare=shared\n").unwrap();
+    touch(
+        &cloud.join("bali/jaeho/dji/DJI_0001.MP4"),
+        1,
+        2_000_000,
+        1_700_000_000,
+    );
+    c.remote = d.path().join("Reels").display().to_string();
+
+    assert!(reel_core::sync_status(&c, "bali", true).is_err());
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err());
+    assert!(
+        !c.base_path("bali").exists(),
+        "no empty baseline was written"
+    );
+}
+
+/// A trip's cloud folder emptied on purpose: emptying its baseline says so, and
+/// Sync and Share go on from an empty cloud.
+#[test]
+fn an_emptied_baseline_lets_a_trip_start_over_in_an_empty_cloud() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (_lib, cloud, c, _trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    fs::remove_dir_all(cloud.join("bali")).unwrap();
+    assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err());
+    fs::write(c.base_path("bali"), "").unwrap();
+    let s = reel_core::sync_status(&c, "bali", true).expect("an empty cloud");
+    assert_eq!(s.to_push.len(), 1);
+    reel_core::push_trip(&c, "bali", |_| {}).expect("shared again");
+    assert!(cloud.join("bali/jaeho/dji/DJI_0001.MP4").is_file());
 }
 
 /// Before a trip's first Share its cloud root may well not exist yet: that's a
