@@ -293,6 +293,12 @@ pub fn resolve(
     resolutions: Vec<DupResolution>,
     mut on: impl FnMut(DupProgress),
 ) -> Result<DupResolveResult, String> {
+    let trips: Vec<&str> = resolutions
+        .iter()
+        .flat_map(|r| std::iter::once(&r.keep).chain(&r.remove))
+        .map(|copy| copy.trip.as_str())
+        .collect();
+    let _claim = crate::busy::own(cfg, &trips, "Duplicates")?;
     let online = rclone::remote_ok(&cfg.remote).is_ok();
     let remote = cfg.remote.trim_end_matches('/');
     // (content id, surviving trip, surviving rel) for each pruned local copy. The

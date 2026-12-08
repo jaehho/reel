@@ -318,6 +318,7 @@ pub fn commit_archive(
     trip: &str,
     mut on: impl FnMut(ArchiveProgress),
 ) -> Result<ArchiveResult, String> {
+    let _claim = crate::busy::own(cfg, &[trip], "Archive")?;
     let (dir, _) = trip_masters(cfg, trip)?;
     // Posters first, so nothing lands between the cloud check and the freeing.
     keep_posters(cfg, trip, &dir, &mut on);

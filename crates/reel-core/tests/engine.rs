@@ -7953,3 +7953,84 @@ fn a_cloud_files_content_id_is_the_one_its_local_copy_has() {
         "9437184-210fdd43054cf2e41604e6441f2bd7d92bcf41f3"
     );
 }
+
+/// Hold a claim on `trip` from another thread, as a background op does, until
+/// the returned sender is dropped.
+fn claimed_elsewhere(
+    c: &Config,
+    trip: &str,
+    owns: bool,
+    what: &'static str,
+) -> std::sync::mpsc::Sender<()> {
+    let (c, trip) = (c.clone(), trip.to_string());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let claim = if owns {
+            reel_core::busy::own(&c, &[&trip], what)
+        } else {
+            reel_core::busy::share(&c, &[&trip], what)
+        };
+        ready.send(claim.is_ok()).unwrap();
+        let _ = released.recv();
+    });
+    assert!(is_ready.recv().unwrap(), "claimed");
+    release
+}
+
+/// Share, Cut and Sync run in the background, and renaming, merging away,
+/// deleting, archiving or moving clips of a trip under one of them left copies
+/// under two names and moves queued for good (found by a stress run). Each now
+/// refuses while another op works on the trip, and an op that only reads or adds
+/// to a trip refuses only while one of those owns it.
+#[test]
+fn ops_that_move_a_trips_files_refuse_while_another_op_works_on_it() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let bali = make_trip(&lib, "bali");
+    make_trip(&lib, "java");
+    let clip = bali.join("jaeho/dji/DJI_0001.MP4");
+    touch(&clip, 0x11, 1000, FIRST);
+    let clips = [clip.display().to_string()];
+
+    let sharing = claimed_elsewhere(&c, "bali", false, "Share");
+    let refusals = [
+        reel_core::rename_trip(&c, "bali", "lombok").err(),
+        reel_core::merge_trips(&c, "bali", "java").err(),
+        reel_core::delete_trip(&c, "bali").err(),
+        reel_core::move_clips(&c, &clips, "java").err(),
+        reel_core::delete_clips(&c, &clips).err(),
+        reel_core::commit_archive(&c, "bali", |_| {}).err(),
+    ];
+    for (i, e) in refusals.iter().enumerate() {
+        let e = e.as_deref().unwrap_or("went through");
+        assert!(
+            e.starts_with("bali is busy: Share is still running"),
+            "op {i}: {e}"
+        );
+    }
+    assert!(
+        clip.is_file() && !lib.join("lombok").exists(),
+        "nothing moved"
+    );
+    drop(sharing);
+
+    let renaming = claimed_elsewhere(&c, "bali", true, "Rename");
+    let e = reel_core::push_trip(&c, "bali", |_| {}).unwrap_err();
+    assert!(
+        e.starts_with("bali is busy: Rename is still running"),
+        "{e}"
+    );
+    drop(renaming);
+    // The claim goes with the thread that held it, a moment after the drop.
+    let mut renamed = reel_core::rename_trip(&c, "bali", "lombok");
+    for _ in 0..100 {
+        if renamed.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        renamed = reel_core::rename_trip(&c, "bali", "lombok");
+    }
+    renamed.expect("free once the Rename is done");
+}

@@ -645,6 +645,7 @@ pub fn reconcile(
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
     }
+    let _claim = crate::busy::share(cfg, &[trip], "Sync")?;
     rclone::remote_ok(&cfg.remote)?;
 
     // 1) replay this trip's owed ops first (a queued rename must run before a push

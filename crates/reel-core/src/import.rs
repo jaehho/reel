@@ -313,6 +313,7 @@ pub fn import_window(
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
     }
+    let _claim = crate::busy::share(cfg, &[trip], "Import")?;
     let roots = card_roots(cfg);
     if roots.is_empty() {
         return Err("no card inserted".into());

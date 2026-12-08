@@ -53,6 +53,7 @@ pub fn restore(
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
     }
+    let _claim = crate::busy::share(cfg, &[trip], "Restore")?;
     let bad: Vec<&String> = rels.iter().filter(|r| !safe_rel(r)).collect();
     if let Some(r) = bad.first() {
         return Err(format!("refusing to restore an unsafe path: {r:?}"));

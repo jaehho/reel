@@ -469,6 +469,10 @@ pub fn recopy_from_card(
         }
     }
 
+    let locals: Vec<&PathBuf> = jobs.iter().map(|j| &j.1).collect();
+    let trips = crate::busy::trips_of(cfg, &locals);
+    let trips: Vec<&str> = trips.iter().map(String::as_str).collect();
+    let _claim = crate::busy::own(cfg, &trips, "Copy again")?;
     let total: u64 = jobs.iter().map(|j| j.4).sum();
     let count = jobs.len();
     let mut copied = 0usize;

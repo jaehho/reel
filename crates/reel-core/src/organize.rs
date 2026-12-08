@@ -369,6 +369,10 @@ pub fn move_clips(cfg: &Config, masters: &[String], dest: &str) -> Result<MoveRe
     if !valid_trip(dest) {
         return Err(format!("invalid trip name: {dest:?}"));
     }
+    let mut trips = crate::busy::trips_of(cfg, masters);
+    trips.push(dest.to_string());
+    let trips: Vec<&str> = trips.iter().map(String::as_str).collect();
+    let _claim = crate::busy::own(cfg, &trips, "Move")?;
     let dst_dir = cfg.lib.join(dest);
     crate::trips::ensure_trip(&dst_dir).map_err(|e| format!("couldn't open trip '{dest}': {e}"))?;
 
@@ -729,6 +733,7 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
     if old == new {
         return Err("that's already its name".into());
     }
+    let _claim = crate::busy::own(cfg, &[old, new], "Rename")?;
     let old_dir = cfg.lib.join(old);
     let new_dir = cfg.lib.join(new);
     if !old_dir.join(".reel").is_file() {
@@ -843,6 +848,7 @@ pub fn merge_trips(cfg: &Config, src: &str, dst: &str) -> Result<MoveResult, Str
     if src == dst {
         return Err("a trip can't merge into itself".into());
     }
+    let _claim = crate::busy::own(cfg, &[src, dst], "Move all")?;
     let src_dir = cfg.lib.join(src);
     if !src_dir.join(".reel").is_file() {
         return Err(format!("no such trip: {src}"));
