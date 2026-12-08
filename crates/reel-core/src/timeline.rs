@@ -1142,7 +1142,7 @@ pub fn build_timeline(cfg: &Config, trip: &str) -> Result<TimelineResult, String
                 .unwrap_or(s.out_f + 1)
                 .max(s.out_f + 1),
             has_audio: info.map(|i| i.has_audio).unwrap_or(false),
-            proxy: proxy.is_file().then_some(proxy),
+            proxy: crate::media::proxy_is_current(&proxy, &s.master).then_some(proxy),
         });
     }
 

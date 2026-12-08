@@ -22,7 +22,8 @@
 
 use crate::config::Config;
 use crate::media::{
-    is_photo, native_proxy_of, proxy_ext, proxy_path, quick_fileid, shown_as_is, under,
+    is_photo, native_proxy_of, proxy_ext, proxy_is_current, proxy_path, quick_fileid, shown_as_is,
+    under,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -80,7 +81,7 @@ fn build(master: &Path, out: &Path) -> Result<PathBuf, String> {
 /// A JPEG of `master`, a photo the webview can't decode, at `out`, or `out` if
 /// already cached. ffmpeg reads HEIC whole even as a phone's grid of tiles.
 fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
-    if out.is_file() {
+    if proxy_is_current(out, master) {
         return Ok(out.to_path_buf());
     }
     let parent = out.parent().ok_or("no proxy dir")?;
@@ -119,7 +120,7 @@ fn publish(tmp: &Path, out: &Path) -> Result<PathBuf, String> {
 /// source over the master: it's already proxy-sized, and decoding 720p H.264 is a
 /// fraction of the cost of decoding 4K HEVC.
 fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
-    if out.is_file() {
+    if proxy_is_current(out, master) {
         return Ok(out.to_path_buf());
     }
 

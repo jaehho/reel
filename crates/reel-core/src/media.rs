@@ -94,6 +94,16 @@ pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
     trip.join(".proxies").join(name)
 }
 
+/// Whether the proxy at `proxy` was made from the file now at `master`, as a build
+/// tool judges it: it is no older than the master. A master replaced at its path
+/// outside reel by a newer file (an edit saved over it, a plain copy) went on
+/// showing its predecessor's proxy (#79). A copy that keeps an older file's time
+/// passes, so reel's own replacements drop the proxy instead.
+pub fn proxy_is_current(proxy: &Path, master: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    matches!((modified(proxy), modified(master)), (Some(p), Some(m)) if p >= m)
+}
+
 /// The extension of `master`'s proxy: a JPEG for a photo, an mp4 for video.
 pub fn proxy_ext(master: &Path) -> &'static str {
     if is_photo(master) {
