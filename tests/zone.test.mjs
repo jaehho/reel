@@ -540,8 +540,9 @@ const sum = (r) => td.deleteSummary({ deleted: 0, bytes: 0, inCloud: 0, keptClou
 check("toast: archived trip leads with the cloud", sum({ bytes: 180 * 1048576, inCloud: 64 }), "Deleted the trip · 180 MiB · 64 clips from the cloud");
 check("toast: ordinary delete is unchanged in shape", sum({ deleted: 3, bytes: GIB, inCloud: 3 }), "Deleted 3 clips · 1.0 GiB · 3 clips from the cloud");
 check("toast: deleting nothing still says so", sum({}), "Deleted 0 clips");
-check("toast: a bare archived trip shows no 0 MiB", sum({ bytes: 2048, inCloud: 3 }), "Deleted the trip · 3 clips from the cloud");
-check("body: nor does the confirm", td.deleteTripPlan("k", { ...archived, bytes: 2048 }).body.includes("MiB)."), false);
+check("toast: a bare archived trip counts its KiB, not 0 MiB", sum({ bytes: 2048, inCloud: 3 }), "Deleted the trip · 2 KiB · 3 clips from the cloud");
+check("body: and so does the confirm", td.deleteTripPlan("k", { ...archived, bytes: 2048 }).body.includes("(2 KiB)."), true);
+check("body: a trip with no bytes names no size", td.deleteTripPlan("k", { ...archived, bytes: 0 }).body.includes("KiB"), false);
 
 // The gate itself: disarmed until the exact name is typed, and Enter or a click
 // can't get around it.
@@ -584,6 +585,27 @@ ask = dd.confirmDanger({ body: "x" });
 check("plain: no field, Delete enabled, Cancel focused", json([dd.els["#danger-type-field"].hidden, go.disabled, dd.els["#danger-cancel"].focused]), json([true, false, true]));
 go.fire("click");
 check("plain: one click confirms", await settled(ask), true);
+
+// Sizes pick their unit from the rounded figure: a size a hair under the next
+// unit used to read "1024 KiB" or "10.0 MiB".
+const fmtBytes = new Function(`${grab(/function fmtBytes\(b\) \{[\s\S]*?\n\}/, "fmtBytes")}; return fmtBytes;`)();
+const MIB = 1048576;
+for (const [b, want] of [
+  [0, "0 KiB"],
+  [37, "1 KiB"],
+  [2048, "2 KiB"],
+  [MIB - 600, "1023 KiB"],
+  [MIB - 400, "1.0 MiB"],
+  [1.25 * MIB, "1.3 MiB"],
+  [9.94 * MIB, "9.9 MiB"],
+  [9.96 * MIB, "10 MiB"],
+  [654 * 1024, "654 KiB"],
+  [1023.4 * MIB, "1023 MiB"],
+  [1023.6 * MIB, "1.0 GiB"],
+  [58 * GIB, "58.0 GiB"],
+]) {
+  check(`size: ${b} bytes`, fmtBytes(b), want);
+}
 
 console.log(fails ? `\n${fails} failed` : `\nall passed`);
 process.exit(fails ? 1 : 0);
