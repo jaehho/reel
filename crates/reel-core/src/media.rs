@@ -98,12 +98,15 @@ pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
 /// made under the name without the master's extension (#93) from the file now
 /// at `master`: by its stamp, so of the clips that shared that name only the
 /// one it was made from takes it, or, made before stamps were kept, by its time
-/// when no other video in the folder has that name.
+/// when no other video in the folder has that name. Done under the removal
+/// count's lock, so a [`remove_proxy`] meanwhile can't leave it at the new name
+/// without its stamp.
 pub fn adopt_legacy_proxy(master: &Path, trip: &Path) {
     let to = proxy_path(master, trip);
     let Some(from) = legacy_proxy_path(master, trip) else {
         return;
     };
+    let _removals = proxy_removals();
     if to.exists() || !proxy_is_current(&from, master) {
         return;
     }
@@ -115,8 +118,12 @@ pub fn adopt_legacy_proxy(master: &Path, trip: &Path) {
             p != master && is_video(&p) && p.file_stem() == stem
         })
     };
-    if (proxy_source_path(&from).exists() || !shares_its_name()) && fs::rename(&from, &to).is_ok() {
-        let _ = fs::rename(proxy_source_path(&from), proxy_source_path(&to));
+    let (from_stamp, to_stamp) = (proxy_source_path(&from), proxy_source_path(&to));
+    if (from_stamp.exists() || !shares_its_name()) && fs::rename(&from, &to).is_ok() {
+        // A stamp left at the new name belongs to no proxy there now.
+        if fs::rename(&from_stamp, &to_stamp).is_err() {
+            let _ = fs::remove_file(&to_stamp);
+        }
     }
 }
 

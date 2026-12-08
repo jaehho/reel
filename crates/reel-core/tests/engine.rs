@@ -7903,14 +7903,30 @@ fn clips_differing_only_in_extension_keep_proxies_of_their_own() {
     );
     assert!(!legacy.exists() && !proxy_source_path(&legacy).exists());
 
-    // One made before stamps were kept goes to the only clip of its name.
+    // One made before stamps were kept goes to no clip that shares its name…
+    set_mtime(&mp4, UNIX_EPOCH + Duration::from_secs(FIRST as u64));
+    let twin = trip.join(".proxies/jaeho__cam__C0001.mp4");
+    touch(&twin, 9, 100, FIRST + 60);
+    fs::remove_file(&of_mp4).unwrap();
+    let remade = reel_core::ensure_proxy(&c, "trip", &mp4).expect("the MP4's, again");
+    assert_ne!(
+        fs::read(&remade).unwrap(),
+        [9; 100],
+        "made again, not taken"
+    );
+    assert!(twin.is_file());
+
+    // …and to the only clip of its name.
     let lone = trip.join("jaeho/cam/C0002.MP4");
     lavfi_video(&lone, "testsrc=size=160x120:rate=15:duration=1");
     set_mtime(&lone, UNIX_EPOCH + Duration::from_secs(FIRST as u64));
     let unstamped = trip.join(".proxies/jaeho__cam__C0002.mp4");
     touch(&unstamped, 8, 100, FIRST + 60);
+    let left = proxy_source_path(&proxy_path(&lone, &trip));
+    fs::write(&left, "100 0").unwrap(); // a stamp left with no proxy
     let of_lone = reel_core::ensure_proxy(&c, "trip", &lone).expect("the lone clip's");
     assert_eq!(fs::read(&of_lone).unwrap(), [8; 100], "taken over too");
+    assert!(!left.exists(), "without the stamp left there");
     let clips = reel_core::review_playlist(&c, "trip").unwrap().clips;
     assert!(clips.iter().all(|c| c.proxied), "each plays its own");
 }

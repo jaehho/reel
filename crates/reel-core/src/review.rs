@@ -136,6 +136,7 @@ pub fn review_playlist(cfg: &Config, trip: &str) -> Result<Playlist, String> {
             // proxy (its extra streams break the webview) or, ideally, a huge
             // master. `has_proxy` tells the UI a cheap source to build from is on
             // hand, so the build is a 720p re-encode rather than a 4K HEVC one.
+            crate::media::adopt_legacy_proxy(m, &dir);
             let cached = proxy_path(m, &dir);
             let proxied = proxy_is_current(&cached, m);
             let play = if proxied { &cached } else { m };
