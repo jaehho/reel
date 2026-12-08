@@ -14,11 +14,13 @@
 #                                  hashes the import recorded, as for clips from before
 #                                  hashing; --archived archives bali. REEL_SEED_MB sets
 #                                  each clip's size (default 32)
-#   scripts/dev snap FILE.png [X,Y|move:X,Y|key:NAME|scroll:X,Y,DY|WAIT_MS ...]
+#   scripts/dev snap FILE.png [X,Y|move:X,Y|key:[ctrl+][shift+][alt+]NAME|scroll:X,Y,NOTCHES|WAIT_MS ...]
 #                                  the window as a PNG through headless Chrome, after
 #                                  clicking each X,Y (page pixels), moving the pointer to
-#                                  move:X,Y, pressing key:NAME (a DOM key
-#                                  name), scrolling DY pixels at X,Y or waiting WAIT_MS in turn
+#                                  move:X,Y, pressing key:NAME (a DOM key name such as
+#                                  Escape or ArrowDown, Space, or one character), turning
+#                                  the wheel NOTCHES at X,Y (negative is up) or waiting
+#                                  WAIT_MS in turn; a step it can't read stops the snap
 #   scripts/dev down               stop this instance's app, bus and broadwayd, by the PIDs it recorded
 #   scripts/dev reset              down, then delete this instance's folder
 #
