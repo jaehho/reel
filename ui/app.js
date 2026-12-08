@@ -38,14 +38,14 @@ window.addEventListener("unhandledrejection", (e) => {
 // ---- formatting ----
 // Sizes under 10 MiB keep a decimal, and under 1 MiB count KiB, as fmtRate does:
 // a photo read "0 MiB", and three trips of 1.3 MiB read "1 MiB" each under a
-// "4 MiB" total.
+// "4 MiB" total. Only nothing at all reads 0.
 function fmtBytes(b) {
   const gib = b / 1073741824;
   if (gib >= 1) return `${gib.toFixed(1)} GiB`;
   const mib = b / 1048576;
   if (mib >= 10) return `${mib.toFixed(0)} MiB`;
   if (mib >= 1) return `${mib.toFixed(1)} MiB`;
-  return `${Math.round(b / 1024)} KiB`;
+  return `${b ? Math.max(1, Math.round(b / 1024)) : 0} KiB`;
 }
 
 // Transfer rate, precise enough that a slow upload doesn't read as "0 MiB/s".
