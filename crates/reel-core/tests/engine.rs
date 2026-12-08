@@ -7342,6 +7342,7 @@ fn a_moved_clip_keeps_its_cloud_size(only_the_listing_knows: bool) {
         reel_core::sync_status(&c, "bali", true).expect("bali listed");
         fs::write(c.base_path("bali"), "").unwrap();
     }
+    make_trip(&c.lib, "java");
     fs::create_dir_all(cloud.join("java")).unwrap();
     reel_core::sync_status(&c, "java", true).expect("java's empty cloud listed");
     let copy = recorded_copy(&c, &card);
@@ -7726,4 +7727,76 @@ fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
     make_trip(&c.lib, "java");
     reel_core::merge_trips(&c, "bali", "java").expect("merge ok");
     assert!(!c.lib.join("bali").exists(), "bali folded into java");
+}
+
+/// A trip deleted or renamed while a listing of it is in flight (a Sync panel
+/// closed mid-check, a Sync of every trip cancelled) keeps no baseline or cached
+/// listing under the name it left: the listing, finishing after, wrote both back,
+/// so a deleted trip's rows outlived its purge and a trip made later under the
+/// name took them over (#77, #78).
+fn a_listing_in_flight_writes_nothing_under_a_name_its_trip_left(rename: bool) {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping gone-trip listing test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, _) = another_computer(d.path(), &cloud);
+    let (rel, sz) = ("jaeho/dji/DJI_0050.MP4", 3_000usize);
+    let bali = make_trip(&c.lib, "bali");
+    fs::write(bali.join(".reel"), "reel project\nshare=shared\n").unwrap();
+    touch(&bali.join(rel), 0xBB, sz, FIRST);
+    touch(&cloud.join("bali").join(rel), 0xBB, sz, FIRST);
+    reel_core::store::FileSet::update(&c.base_path("bali"), |b| b.insert(rel, sz as u64)).unwrap();
+    let cache = c.cloud_cache_path("bali");
+
+    let listing = reel_core::store::listing_guard(&[&cache]);
+    let status = {
+        let c = c.clone();
+        std::thread::spawn(move || reel_core::sync_status(&c, "bali", true).map(|_| ()))
+    };
+    // The status has read the trip and waits on the listing.
+    std::thread::sleep(Duration::from_millis(300));
+    let op = {
+        let c = c.clone();
+        std::thread::spawn(move || {
+            if rename {
+                reel_core::rename_trip(&c, "bali", "java").map(|_| ())
+            } else {
+                reel_core::delete_trip(&c, "bali").map(|_| ())
+            }
+        })
+    };
+    // The op has moved or removed the folder and baseline, and waits on the listing.
+    let waited = std::time::Instant::now();
+    while c.base_path("bali").exists() && waited.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(listing);
+    let _ = status.join().unwrap();
+    op.join().unwrap().expect("the op went through");
+
+    assert!(
+        !c.base_path("bali").exists(),
+        "no baseline under the old name"
+    );
+    assert!(!cache.exists(), "no cached listing under the old name");
+    // Nor a listing begun after the folder went, as a Sync of every trip does
+    // from the trip list it took first.
+    let _ = reel_core::sync_status(&c, "bali", true);
+    assert!(!c.base_path("bali").exists() && !cache.exists());
+    if rename {
+        let base = reel_core::store::FileSet::load(&c.base_path("java"));
+        assert_eq!(base.get(rel), Some(sz as u64), "the baseline went with it");
+    }
+}
+
+#[test]
+fn a_listing_in_flight_writes_nothing_for_a_deleted_trip() {
+    a_listing_in_flight_writes_nothing_under_a_name_its_trip_left(false);
+}
+
+#[test]
+fn a_listing_in_flight_writes_nothing_under_a_renamed_trips_old_name() {
+    a_listing_in_flight_writes_nothing_under_a_name_its_trip_left(true);
 }

@@ -26,7 +26,7 @@ use crate::organize::row_rel;
 use crate::rclone;
 use crate::store::{
     forget_in_cloud_cache, listing_guard, load_cloud_cache, now_epoch, save_cloud_cache,
-    CloudCache, FileSet, Pending, PendingOp,
+    state_guard, CloudCache, FileSet, Pending, PendingOp,
 };
 use crate::trips::{reads_archived, trip_dirs, trip_meta};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -298,7 +298,9 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
             let now = now_epoch();
             // Not while migrating: the listing is empty because the footage is
             // still under the old name, and caching that would outlive the rename.
-            if !migrating {
+            // Nor for a trip deleted or renamed while this listing was fetched:
+            // they drop or move its cache under this lock after the folder.
+            if !migrating && cfg.has_trip(trip) {
                 let _ = save_cloud_cache(&cache, now, &fetched);
             }
             drop(listing);
@@ -346,7 +348,7 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
             // Replay the edits against fresh state under the lock — a push, pull or
             // delete may have written this baseline while the cloud listing above was
             // in flight, and a wholesale save of our snapshot would drop it.
-            let _ = FileSet::update(&base_p, |base| {
+            let _ = update_baseline(cfg, trip, |base| {
                 for (rel, size) in &b_adopt {
                     base.insert(rel, *size);
                 }
@@ -395,6 +397,27 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
         && ts.conflicts.is_empty()
         && ts.pending == 0;
     Ok(ts)
+}
+
+/// Edit `trip`'s baseline as [`FileSet::update`] does, unless the trip went while
+/// the op that edits it was in flight. Delete and rename remove or move a trip's
+/// folder first and its baseline after, under this same lock, so the edit either
+/// lands before they reach the baseline or finds the folder gone and is dropped.
+/// Written under the name the trip left, it outlived a delete's purge, and a trip
+/// made later under that name took it over (#77, #78).
+pub(crate) fn update_baseline(
+    cfg: &Config,
+    trip: &str,
+    f: impl FnOnce(&mut FileSet),
+) -> std::io::Result<()> {
+    let _g = state_guard();
+    if !cfg.has_trip(trip) {
+        return Ok(());
+    }
+    let path = cfg.base_path(trip);
+    let mut base = FileSet::load(&path);
+    f(&mut base);
+    base.save(&path)
 }
 
 /// Your local masters not yet in the baseline — the network-free "to share" set.

@@ -138,6 +138,11 @@ impl Config {
         self.synced_dir().join(format!("{trip}.tsv"))
     }
 
+    /// Whether the library holds a trip of this name.
+    pub fn has_trip(&self, trip: &str) -> bool {
+        self.lib.join(trip).join(".reel").is_file()
+    }
+
     /// Per-trip cache of the last cloud listing we fetched, so the dashboard can
     /// show cloud-side drift (and a "checked N ago") without a network hit.
     pub fn cloud_cache_path(&self, trip: &str) -> PathBuf {

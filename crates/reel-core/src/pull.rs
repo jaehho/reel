@@ -11,7 +11,6 @@ use crate::config::Config;
 use crate::media::{has_ext, masters_in, CAPTURE_EXT};
 use crate::model::{Contributor, PullProgress, PullResult};
 use crate::rclone;
-use crate::store::FileSet;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -153,7 +152,7 @@ pub fn pull_person(
             Some((rel, fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
         })
         .collect();
-    let _ = FileSet::update(&cfg.base_path(trip), |base| {
+    let _ = crate::sync::update_baseline(cfg, trip, |base| {
         for (rel, size) in &rows {
             base.insert(rel, *size);
         }
