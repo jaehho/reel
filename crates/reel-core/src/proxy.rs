@@ -92,7 +92,7 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         || Command::new("ffmpeg")
             .args(FF_BASE)
             .arg(master)
-            .args(["-frames:v", "1"])
+            .args(["-frames:v", "1", "-q:v", PHOTO_QUALITY])
             .arg(&tmp)
             .status()
             .is_ok_and(|s| s.success());
@@ -102,6 +102,11 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     let _ = std::fs::remove_file(&tmp);
     Err(format!("ffmpeg couldn't read {}", master.display()))
 }
+
+/// The JPEG quality of a photo's proxy, on ffmpeg's scale of 2 (best) to 31. Left
+/// unset, ffmpeg aims at a bitrate instead, which on a 12 MP photo came to about
+/// 8, blocky at Review's zoom (#80); 3 measured within sight of the source.
+const PHOTO_QUALITY: &str = "3";
 
 /// The raw photo kinds reel takes, whose sensor data ffmpeg either can't read (a
 /// tiled DNG, as DJI's drones write since about 2023) or renders flat and dark.
