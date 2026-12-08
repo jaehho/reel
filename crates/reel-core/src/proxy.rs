@@ -113,14 +113,14 @@ const RAW_EXT: &[&str] = &["dng"];
 /// link to the master in a scratch folder. False when there is none to copy,
 /// such as a preview stored as a bitmap, or LibRaw missing.
 fn raw_preview(master: &Path, out: &Path) -> bool {
-    let Some(name) = master.file_name() else {
+    let (Some(name), Ok(target)) = (master.file_name(), master.canonicalize()) else {
         return false;
     };
     let Ok(scratch) = tempfile::tempdir() else {
         return false;
     };
     let link = scratch.path().join(name);
-    if std::os::unix::fs::symlink(master, &link).is_err() {
+    if std::os::unix::fs::symlink(target, &link).is_err() {
         return false;
     }
     let extracted = Command::new("simple_dcraw")

@@ -10,6 +10,7 @@ pkgbase = reel-git
 	depends = webkit2gtk-4.1
 	depends = gtk3
 	depends = ffmpeg
+	depends = libraw
 	depends = rclone
 	depends = gst-libav
 	depends = gst-plugins-good
