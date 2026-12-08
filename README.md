@@ -137,8 +137,11 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   returns. Deriving deletion from *intent* (not local absence) means **archive**
   reads as in-sync rather than a phantom delete; "safe to clear" now comes from the
   baseline, so a post-share import stops falsely reading as safe; and **rename** no
-  longer drags other contributors' cloud footage. Engine in `sync.rs` / `store.rs`,
-  headlessly tested.
+  longer drags other contributors' cloud footage. Share, Cut and Sync run in the
+  background, so an op that moves or removes a trip's files (Rename, Move all,
+  Move, Delete, Archive, Copy again, removing a duplicate) refuses while another op
+  is working on that trip and says which; try again once it finishes. Engine in
+  `sync.rs` / `store.rs` / `busy.rs`, headlessly tested.
 - [x] **8 — Per-trip sharing**: share one trip's cloud folder with specific people
   instead of exposing the whole cloud. A per-trip **Sharing panel** (⋯ → Sharing…)
   lists who a trip is shared with and adds/revokes friends, driving the **OCS Share

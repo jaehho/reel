@@ -293,6 +293,14 @@ pub fn resolve(
     resolutions: Vec<DupResolution>,
     mut on: impl FnMut(DupProgress),
 ) -> Result<DupResolveResult, String> {
+    let pruned: Vec<&str> = resolutions
+        .iter()
+        .flat_map(|r| &r.remove)
+        .map(|copy| copy.trip.as_str())
+        .collect();
+    let kept: Vec<&str> = resolutions.iter().map(|r| r.keep.trip.as_str()).collect();
+    let _pruning = crate::busy::own(cfg, &pruned, "Duplicates")?;
+    let _keeping = crate::busy::share(cfg, &kept, "Duplicates")?;
     let online = rclone::remote_ok(&cfg.remote).is_ok();
     let remote = cfg.remote.trim_end_matches('/');
     // (content id, surviving trip, surviving rel) for each pruned local copy. The

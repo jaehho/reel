@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod archive;
+pub mod busy;
 pub mod cancel;
 pub mod cards;
 pub mod config;

@@ -95,6 +95,9 @@ struct Doomed {
 /// too; pulled footage is only removed locally. Every clip is tombstoned. The
 /// selection may span trips.
 pub fn delete_clips(cfg: &Config, masters: &[String]) -> Result<DeleteResult, String> {
+    let trips = crate::busy::trips_of(cfg, masters);
+    let trips: Vec<&str> = trips.iter().map(String::as_str).collect();
+    let _claim = crate::busy::own(cfg, &trips, "Delete")?;
     // ---- resolve targets while the files are still here (need size + id) ----
     let ledger_pre = Ledger::load(&cfg.ledger_path());
     let mut doomed: Vec<Doomed> = Vec::new();
@@ -334,6 +337,7 @@ pub fn delete_trip_preview(cfg: &Config, trip: &str) -> Result<DeletePreview, St
 /// every clip it owned, and — if it was shared — purge *your* contribution from
 /// the cloud (other contributors' cloud footage stays). Refuses a bad/unknown trip.
 pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
+    let _claim = crate::busy::own(cfg, &[trip], "Delete")?;
     let dir = deletable_trip(cfg, trip)?;
 
     // Read before the directory and its baseline go.

@@ -7953,3 +7953,204 @@ fn a_cloud_files_content_id_is_the_one_its_local_copy_has() {
         "9437184-210fdd43054cf2e41604e6441f2bd7d92bcf41f3"
     );
 }
+
+/// A claim on `trip` held by another thread, as a background op holds one, given
+/// back by the time this is dropped.
+struct ClaimedElsewhere {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ClaimedElsewhere {
+    fn drop(&mut self) {
+        self.release.take();
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+fn claimed_elsewhere(c: &Config, trip: &str, owns: bool, what: &'static str) -> ClaimedElsewhere {
+    let (c, trip) = (c.clone(), trip.to_string());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let claim = if owns {
+            reel_core::busy::own(&c, &[&trip], what)
+        } else {
+            reel_core::busy::share(&c, &[&trip], what)
+        };
+        ready.send(claim.is_ok()).unwrap();
+        let _ = released.recv();
+    });
+    assert!(is_ready.recv().unwrap(), "claimed");
+    ClaimedElsewhere {
+        release: Some(release),
+        thread: Some(thread),
+    }
+}
+
+fn assert_busy(results: &[Result<(), String>], with: &str) {
+    for (i, r) in results.iter().enumerate() {
+        let e = r.as_ref().err().map_or("went through", String::as_str);
+        assert!(
+            e.starts_with(&format!("bali is busy: {with} is still running")),
+            "op {i}: {e}"
+        );
+    }
+}
+
+/// Share, Cut and Sync run in the background, and renaming, merging away,
+/// deleting, archiving or moving clips of a trip under one of them left copies
+/// under two names and moves queued for good (found by a stress run, #86). Each
+/// now refuses while another op works on the trip, and an op that only reads or
+/// adds to a trip refuses only while one of those owns it.
+#[test]
+fn ops_that_move_a_trips_files_refuse_while_another_op_works_on_it() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let bali = make_trip(&lib, "bali");
+    make_trip(&lib, "java");
+    let clip = bali.join("jaeho/dji/DJI_0001.MP4");
+    touch(&clip, 0x11, 1000, FIRST);
+    let clips = [clip.display().to_string()];
+    let loc = |trip: &str| reel_core::model::DupLoc {
+        trip: trip.into(),
+        rel: "jaeho/dji/DJI_0001.MP4".into(),
+        local: true,
+        in_cloud: false,
+        bytes: 1000,
+    };
+    let pruning_bali = || {
+        let r = reel_core::model::DupResolution {
+            keep: loc("java"),
+            remove: vec![loc("bali")],
+        };
+        reel_core::dedup::resolve(&c, vec![r], |_| {}).map(|_| ())
+    };
+
+    let sharing = claimed_elsewhere(&c, "bali", false, "Share");
+    assert_busy(
+        &[
+            reel_core::rename_trip(&c, "bali", "lombok").map(|_| ()),
+            reel_core::merge_trips(&c, "bali", "java").map(|_| ()),
+            reel_core::delete_trip(&c, "bali").map(|_| ()),
+            reel_core::move_clips(&c, &clips, "java").map(|_| ()),
+            reel_core::delete_clips(&c, &clips).map(|_| ()),
+            reel_core::commit_archive(&c, "bali", |_| {}).map(|_| ()),
+            pruning_bali(),
+        ],
+        "Share",
+    );
+    assert!(
+        clip.is_file() && !lib.join("lombok").exists(),
+        "nothing moved"
+    );
+    let keeping_bali = reel_core::model::DupResolution {
+        keep: loc("bali"),
+        remove: vec![],
+    };
+    let kept = reel_core::dedup::resolve(&c, vec![keeping_bali], |_| {});
+    assert!(
+        kept.is_ok(),
+        "the trip a duplicate is kept in is only read: {kept:?}"
+    );
+    drop(sharing);
+
+    let renaming = claimed_elsewhere(&c, "bali", true, "Rename");
+    assert_busy(
+        &[
+            reel_core::push_trip(&c, "bali", |_| {}).map(|_| ()),
+            reel_core::cut_trip(&c, "bali", |_| {}).map(|_| ()),
+            reel_core::reconcile(&c, "bali", Default::default(), |_| {}).map(|_| ()),
+            reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).map(|_| ()),
+            reel_core::pull_person(&c, "bali", "mina", |_| {}).map(|_| ()),
+            reel_core::restore(&c, "bali", &[], |_| {}).map(|_| ()),
+        ],
+        "Rename",
+    );
+    drop(renaming);
+    reel_core::rename_trip(&c, "bali", "lombok").expect("free once the Rename is done");
+}
+
+/// Copy again owns the trip of each clip it mends.
+#[test]
+fn copy_again_refuses_while_another_op_works_on_the_clips_trip() {
+    let (_d, c, card, local) = imported_then_changed_locally();
+    let sharing = claimed_elsewhere(&c, "bali", false, "Share");
+    let r = reel_core::recopy_from_card(&c, &[card.display().to_string()], |_| {}).map(|_| ());
+    assert_busy(&[r], "Share");
+    drop(sharing);
+    let r = reel_core::recopy_from_card(&c, &[card.display().to_string()], |_| {}).unwrap();
+    assert_eq!(
+        r.copied,
+        1,
+        "mended once the Share is done: {}",
+        local.display()
+    );
+}
+
+/// A queued cloud op replayed while a trip it names was being renamed moved files
+/// out from under the rename, which then retargeted the op to a name it could
+/// never replay from. A sync now leaves the op queued while either trip is busy.
+#[test]
+fn a_queued_cloud_op_waits_while_a_trip_it_names_is_busy() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping queued op claim test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let cloud = d.path().join("cloud");
+    let mut c = cfg(&lib, &d.path().join("state"), None);
+    c.remote = cloud.display().to_string();
+    make_trip(&lib, "bali");
+    make_trip(&lib, "java");
+    let up = cloud.join("bali/jaeho/dji/DJI_0001.MP4");
+    touch(&up, 0x11, 1000, FIRST);
+    let op = reel_core::store::PendingOp::Move {
+        from: "bali".into(),
+        to: "java".into(),
+        rel: "jaeho/dji/DJI_0001.MP4".into(),
+        to_rel: None,
+    };
+    reel_core::store::Pending::update(&c.pending_path(), |p| p.push(FIRST, op)).unwrap();
+    let queued = || {
+        reel_core::store::Pending::load(&c.pending_path())
+            .rows
+            .len()
+    };
+
+    let renaming = claimed_elsewhere(&c, "bali", true, "Rename");
+    let _ = reel_core::reconcile(&c, "java", Default::default(), |_| {});
+    assert_eq!(queued(), 1, "a trip's own sync");
+    let _ = reel_core::reconcile_all(&c, |_| {});
+    assert_eq!(queued(), 1, "a sync of every trip");
+    assert!(up.is_file(), "nothing moved in the cloud");
+    drop(renaming);
+    reel_core::reconcile_all(&c, |_| {}).unwrap();
+    assert_eq!(queued(), 0, "replayed once the Rename is done");
+    assert!(cloud.join("java/jaeho/dji/DJI_0001.MP4").is_file());
+}
+
+/// Sync of every trip lists the trips first, and a trip deleted or renamed before
+/// the sweep reached it was made again by a Pull of a friend's clips from the
+/// cloud under its name. Sync now refuses a trip that isn't there.
+#[test]
+fn a_sync_of_a_trip_that_is_gone_makes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let cloud = d.path().join("cloud");
+    let mut c = cfg(&lib, &d.path().join("state"), None);
+    c.remote = cloud.display().to_string();
+    fs::create_dir_all(&lib).unwrap();
+    touch(&cloud.join("gone/mina/dji/DJI_0001.MP4"), 0x22, 1000, FIRST);
+    let acts = reel_core::model::SyncActions {
+        pull: true,
+        ..Default::default()
+    };
+    let e = reel_core::reconcile(&c, "gone", acts, |_| {}).unwrap_err();
+    assert_eq!(e, "no such trip: gone");
+    assert!(!lib.join("gone").exists());
+}

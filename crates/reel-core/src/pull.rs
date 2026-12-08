@@ -80,6 +80,7 @@ pub fn pull_person(
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
     }
+    let _claim = crate::busy::share(cfg, &[trip], "Pull")?;
     if !valid_person(person) {
         return Err(format!("invalid person: {person:?}"));
     }

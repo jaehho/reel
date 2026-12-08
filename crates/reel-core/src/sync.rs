@@ -645,6 +645,11 @@ pub fn reconcile(
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
     }
+    let _claim = crate::busy::share(cfg, &[trip], "Sync")?;
+    // A trip deleted or renamed after a sweep listed it: a Pull would make it again.
+    if !cfg.has_trip(trip) {
+        return Err(format!("no such trip: {trip}"));
+    }
     rclone::remote_ok(&cfg.remote)?;
 
     // 1) replay this trip's owed ops first (a queued rename must run before a push
@@ -661,6 +666,11 @@ pub fn reconcile(
             trip: trip.to_string(),
             ..Default::default()
         });
+        // A trip the op names that another op is renaming or moving keeps it
+        // queued for the next sync.
+        let Ok(_claim) = crate::busy::share(cfg, &op.trips(), "Sync") else {
+            continue;
+        };
         if replay(cfg, op) {
             replayed += 1;
             applied.push(op.clone());
@@ -816,6 +826,11 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
             trip: op.trip().to_string(),
             ..Default::default()
         });
+        // A trip the op names that another op is renaming or moving keeps it
+        // queued for the next sync.
+        let Ok(_claim) = crate::busy::share(cfg, &op.trips(), "Sync") else {
+            continue;
+        };
         if replay(cfg, op) {
             replayed += 1;
             applied.push(op.clone());
@@ -852,6 +867,9 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
         let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
+        if !cfg.has_trip(name) {
+            continue;
+        }
         let trip_index = i as u32 + 1;
         // One trip failing (a bad remote path, say) shouldn't abort the sweep.
         // Each event is stamped with this trip's place in the sweep so the UI can
