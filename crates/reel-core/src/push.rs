@@ -231,6 +231,7 @@ pub fn push_trip(
         return Err(format!("invalid trip name: {trip:?}"));
     }
     let _claim = crate::busy::share(cfg, &[trip], "Share")?;
+    let _stoppable = crate::cancel::Stoppable::enter();
     let dir = cfg.lib.join(trip);
     if !dir.join(".reel").is_file() {
         return Err(format!("no such trip: {trip}"));
@@ -246,7 +247,22 @@ pub fn push_trip(
             doubled_paths_advice(cfg, trip)
         ));
     }
-    rclone::remote_ok(&cfg.remote)?;
+    let checked = rclone::remote_ok(&cfg.remote)
+        .and_then(|()| crate::sync::require_cloud_root(cfg))
+        .and_then(|()| crate::sync::require_trip_footage_now(cfg, trip));
+    match checked {
+        // A stop ends a cloud call with an error; it is reported as the stop it is.
+        Err(_) if crate::cancel::stopped() => {
+            return Ok(PushResult {
+                trip: trip.to_string(),
+                files: 0,
+                bytes: 0,
+                uploaded: 0,
+                stopped: true,
+            })
+        }
+        checked => checked?,
+    }
     let me = cfg.user_scope()?;
     let dest = format!("{}/{}/{}", cfg.remote.trim_end_matches('/'), trip, me);
 

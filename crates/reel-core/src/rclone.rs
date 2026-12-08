@@ -6,8 +6,100 @@
 use crate::media::{fileid_from, CHUNK};
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+/// Flags for a quick cloud call: a move, a delete, a listing or a ranged read.
+/// rclone retries a request that times out, 10 times by default, so on its own
+/// timeouts (1 min to connect, 5 min without data) a server that stopped
+/// answering held a call, and the trip it works on, for up to 50 minutes (#89).
+/// These give up within about a minute. Uploads and downloads keep rclone's
+/// defaults, since a slow link can stall longer between chunks.
+const QUICK_FLAGS: &[&str] = &[
+    "--contimeout",
+    "15s",
+    "--timeout",
+    "30s",
+    "--low-level-retries",
+    "2",
+];
+
+/// How often a quick call looks for a stop while rclone runs.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Run `rclone <args>` as a quick cloud call, its output captured. Inside a job
+/// with a Stop button a stop ends it at once, rather than when the server
+/// answers, and gives `None`: a move or a delete it cut off may or may not have
+/// happened in the cloud, which the next replay finds out.
+fn quick(args: &[&str]) -> Result<Option<Output>, String> {
+    if crate::cancel::stops_here() {
+        return Ok(None);
+    }
+    let mut child = Command::new("rclone")
+        .args(args)
+        .args(QUICK_FLAGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run rclone: {e}"))?;
+    // Drained on threads: a listing outgrows a pipe's buffer, and rclone would
+    // then wait on us while we wait on it.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let status = loop {
+        let waited = child
+            .try_wait()
+            .map_err(|e| format!("rclone wait failed: {e}"));
+        if waited.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(status) = waited? {
+            break Some(status);
+        }
+        if crate::cancel::stops_here() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(STOP_POLL);
+    };
+    let (stdout, stderr) = (
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    );
+    Ok(status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+/// Whether a quick call ran to a zero exit; false when it failed or was stopped.
+fn quick_ok(args: &[&str]) -> Result<bool, String> {
+    Ok(quick(args)?.is_some_and(|out| out.status.success()))
+}
 
 /// Move `src` to `dst` inside the cloud (each a `remote:path` or a local path) —
 /// used to mirror a local reorganize in the shared cloud so a shared trip stays
@@ -18,39 +110,21 @@ use std::process::{Command, Stdio};
 /// may be another clip's only copy (#61); the move then reads as not synced and
 /// stays queued, and the source stays where it is.
 pub fn move_path(src: &str, dst: &str) -> Result<bool, String> {
-    Command::new("rclone")
-        .args(["moveto", "--immutable", src, dst])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .map_err(|e| format!("couldn't run rclone: {e}"))
+    quick_ok(&["moveto", "--immutable", src, dst])
 }
 
 /// Delete one file from the cloud (`remote:path` or a local path) — permanent
 /// delete erasing your own footage everywhere. `deletefile` removes exactly one
 /// object; a missing target exits non-zero, read as "nothing removed".
 pub fn delete_file(path: &str) -> Result<bool, String> {
-    Command::new("rclone")
-        .args(["deletefile", path])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .map_err(|e| format!("couldn't run rclone: {e}"))
+    quick_ok(&["deletefile", path])
 }
 
 /// Recursively remove a cloud directory. Callers MUST scope this to a single
 /// person's subtree of one trip (`<remote>/<trip>/<you>`) — never a whole trip,
 /// which would take other contributors' footage with it.
 pub fn purge(path: &str) -> Result<bool, String> {
-    Command::new("rclone")
-        .args(["purge", path])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .map_err(|e| format!("couldn't run rclone: {e}"))
+    quick_ok(&["purge", path])
 }
 
 /// rclone's exit code for "directory not found" — the one failure that genuinely
@@ -71,10 +145,8 @@ const EXIT_DIR_NOT_FOUND: i32 = 3;
 /// reported as "empty" would walk them to a permanent delete. `remote_ok` can't
 /// cover this: it only reads the local rclone config and passes while offline.
 pub fn lsjson(path: &str) -> Result<Vec<Value>, String> {
-    let out = Command::new("rclone")
-        .args(["lsjson", "-R", "--files-only", path])
-        .output()
-        .map_err(|e| format!("couldn't run rclone: {e}"))?;
+    let out = quick(&["lsjson", "-R", "--files-only", path])?
+        .ok_or_else(|| format!("stopped before the cloud at {path} was listed"))?;
     if !out.status.success() {
         if out.status.code() == Some(EXIT_DIR_NOT_FOUND) {
             return Ok(Vec::new()); // nothing in the cloud for this path yet
@@ -88,6 +160,48 @@ pub fn lsjson(path: &str) -> Result<Vec<Value>, String> {
         ));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("couldn't read cloud listing: {e}"))
+}
+
+/// Whether the cloud file or folder `path` is there: false only when rclone says
+/// it isn't, an error when rclone couldn't find out.
+/// The names of the folders directly in a cloud folder; none when it isn't there.
+pub fn dirs(path: &str) -> Result<Vec<String>, String> {
+    let out = quick(&["lsjson", "--dirs-only", path])?
+        .ok_or_else(|| format!("stopped before the cloud at {path} was listed"))?;
+    if out.status.code() == Some(EXIT_DIR_NOT_FOUND) {
+        return Ok(Vec::new());
+    }
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "couldn't list the cloud at {path} — {}",
+            why.lines().last().unwrap_or("").trim()
+        ));
+    }
+    let entries: Vec<Value> = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("couldn't read the cloud's listing of {path}: {e}"))?;
+    Ok(entries
+        .iter()
+        .filter_map(|e| e["Name"].as_str().map(str::to_string))
+        .collect())
+}
+
+pub fn exists(path: &str) -> Result<bool, String> {
+    let out = quick(&["lsjson", "--stat", path])?
+        .ok_or_else(|| format!("stopped before the cloud at {path} was checked"))?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    if out.status.code() == Some(EXIT_DIR_NOT_FOUND) {
+        return Ok(false);
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let why = why.lines().last().unwrap_or("").trim();
+    Err(format!(
+        "couldn't look for {path} in the cloud{}{}",
+        if why.is_empty() { "" } else { " — " },
+        why
+    ))
 }
 
 /// The content id (`media::fileid_of`'s) of the cloud file at `path`, from two
@@ -108,19 +222,8 @@ pub fn fileid_at(path: &str) -> Option<String> {
 /// `count` bytes of the cloud file at `path` from `offset`; `None` unless all of
 /// them came back.
 fn cat_range(path: &str, offset: u64, count: u64) -> Option<Vec<u8>> {
-    let out = Command::new("rclone")
-        .args([
-            "cat",
-            "--offset",
-            &offset.to_string(),
-            "--count",
-            &count.to_string(),
-            path,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let (offset, count_s) = (offset.to_string(), count.to_string());
+    let out = quick(&["cat", "--offset", &offset, "--count", &count_s, path]).ok()??;
     (out.status.success() && out.stdout.len() as u64 == count).then_some(out.stdout)
 }
 
@@ -229,4 +332,51 @@ where
         .map(|s| s.success())
         .map_err(|e| format!("rclone wait failed: {e}"))?;
     Ok(ok && !stopping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    /// A server that takes connections and never answers, as a hung Nextcloud.
+    fn hung_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().collect();
+            drop(held);
+        });
+        format!(":webdav,url='http://127.0.0.1:{port}',vendor=other:x")
+    }
+
+    /// Inside a job with a Stop button, a stop ends a call the server never
+    /// answers at once, not after rclone's timeouts and retries (#89).
+    #[test]
+    fn a_stop_ends_a_hung_cloud_call() {
+        if Command::new("rclone").arg("version").output().is_err() {
+            return;
+        }
+        let remote = hung_server();
+        let _token = crate::cancel::TOKEN_IN_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _stoppable = crate::cancel::Stoppable::enter();
+        crate::cancel::reset_stop();
+        let stopper = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            crate::cancel::request_stop();
+        });
+        let started = Instant::now();
+        let listed = lsjson(&remote);
+        stopper.join().unwrap();
+        crate::cancel::reset_stop();
+        assert!(listed.is_err(), "a stopped listing is no listing");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 }

@@ -2794,6 +2794,13 @@ body.org-dragging .org-lane {
 .plan-row.offline .log-note {
   color: var(--warn);
 }
+/* a refusal's reason is a sentence or two: it goes under the name, wrapped */
+.plan-row.failed {
+  flex-wrap: wrap;
+}
+.plan-row.failed .log-note {
+  flex: 1 1 100%;
+}
 /* per-trip running log: each trip a row that ticks from busy → done */
 .sync-log {
   list-style: none;
