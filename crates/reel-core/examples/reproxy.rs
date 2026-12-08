@@ -34,6 +34,10 @@ fn main() {
         if !pdir.is_dir() {
             continue;
         }
+        let masters = reel_core::media::masters_in(&dir);
+        for master in &masters {
+            reel_core::media::adopt_legacy_proxy(master, &dir);
+        }
 
         // What's cached, by proxy filename. Masters are matched *to* this rather than
         // parsed back out of it: `rel_stem` flattens `/` to `__`, and reversing that
@@ -53,7 +57,6 @@ fn main() {
         // away" — an archived trip, or a library that isn't fully mounted. Nothing
         // here can be rebuilt, and treating the whole cache as orphaned would delete
         // it on the strength of a guess. Leave it alone.
-        let masters = reel_core::media::masters_in(&dir);
         if masters.is_empty() {
             println!("  {trip}: {} cached, no masters — skipped", cached.len());
             continue;

@@ -56,7 +56,9 @@ pub fn ensure_proxy(cfg: &Config, trip: &str, master: &Path) -> Result<PathBuf, 
     if shown_as_is(master) {
         return Ok(master.to_path_buf());
     }
-    build(master, &proxy_path(master, &cfg.lib.join(trip)))
+    let dir = cfg.lib.join(trip);
+    crate::media::adopt_legacy_proxy(master, &dir);
+    build(master, &proxy_path(master, &dir))
 }
 
 /// A card-preview proxy for a clip still on the card, cached by content id under

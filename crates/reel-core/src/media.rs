@@ -83,15 +83,39 @@ pub fn is_photo(p: &Path) -> bool {
 const WEBVIEW_PHOTO_EXT: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
 /// Where `master`'s review proxy is cached in `trip`: under `.proxies/`, named
-/// by its path in the trip. A photo's keeps the photo's extension before `.jpg`,
-/// so `X.HEIC` and `X.DNG` in one folder never share one.
+/// by its path in the trip, its extension kept, so `X.MP4` and `X.MOV`, or
+/// `X.HEIC` and `X.DNG`, in one folder never share one (#93).
 pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
-    let stem = rel_stem(master, trip);
-    let name = match master.extension().filter(|_| is_photo(master)) {
-        Some(ext) => format!("{stem}.{}.jpg", ext.to_string_lossy()),
-        None => format!("{stem}.mp4"),
-    };
+    let ext = master.extension().unwrap_or_default().to_string_lossy();
+    let kind = if is_photo(master) { "jpg" } else { "mp4" };
+    let name = format!("{}.{ext}.{kind}", rel_stem(master, trip));
     trip.join(".proxies").join(name)
+}
+
+/// Give `master`'s video proxy the name [`proxy_path`] gives it now, if one was
+/// made under the name without the master's extension (#93) from the file now
+/// at `master`: by its stamp, so of the clips that shared that name only the
+/// one it was made from takes it, or, made before stamps were kept, by its time
+/// when no other video in the folder has that name.
+pub fn adopt_legacy_proxy(master: &Path, trip: &Path) {
+    let to = proxy_path(master, trip);
+    let from = trip
+        .join(".proxies")
+        .join(format!("{}.mp4", rel_stem(master, trip)));
+    if is_photo(master) || to.exists() || !proxy_is_current(&from, master) {
+        return;
+    }
+    let shares_its_name = || {
+        let stem = master.file_stem();
+        let folder = master.parent().map(fs::read_dir);
+        folder.into_iter().flatten().flatten().flatten().any(|e| {
+            let p = e.path();
+            p != master && is_video(&p) && p.file_stem() == stem
+        })
+    };
+    if (proxy_source_path(&from).exists() || !shares_its_name()) && fs::rename(&from, &to).is_ok() {
+        let _ = fs::rename(proxy_source_path(&from), proxy_source_path(&to));
+    }
 }
 
 /// The raw photo kinds reel takes, whose sensor data ffmpeg either can't read (a
