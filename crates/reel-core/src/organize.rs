@@ -34,6 +34,7 @@ use crate::store::{
     Pending, PendingOp, PARTIAL_TAG,
 };
 use crate::sync::rel_of;
+use crate::sync::TripFolderMove;
 use crate::trips::{set_trip_meta, trip_meta};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -748,10 +749,18 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
     }
 
     let masters_v = masters_in(&old_dir);
-    // Only your own subtree is ever moved in the cloud, so the rename only needs
-    // the cloud when your footage is up there (`shared`); a friend's pulled
-    // footage stays under the old cloud name — see the cloud block below.
-    let needs_cloud = is_shared(&old_dir);
+    // The trip's cloud folder follows it, friends' footage and shares included,
+    // whenever this computer saw one: shared, or synced with friends' footage.
+    let needs_cloud = is_shared(&old_dir) || crate::sync::cloud_has_trip(cfg, old);
+    if needs_cloud {
+        // When `<new>` is already in the cloud only `<old>/<you>` moves, which
+        // takes a usable user.
+        cfg.user_scope()?;
+    }
+    // Checked under the old name, which the cloud still has.
+    let cloud_ready = needs_cloud
+        && rclone::remote_ok(&cfg.remote).is_ok()
+        && crate::sync::require_cloud_root(cfg).is_ok();
 
     fs::rename(&old_dir, &new_dir).map_err(|e| format!("couldn't rename '{old}': {e}"))?;
 
@@ -791,13 +800,12 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
     // cloud: move the trip's folder, so its shares and friends' footage follow
     // (`move_trip_folder`). Offline, queue it.
     let mut cloud_synced = true;
+    let mut moved = TripFolderMove::Failed;
     if needs_cloud {
-        // When `<new>` is already in the cloud only `<old>/<you>` moves, which
-        // takes a usable user; refuse before anything moves rather than queue it.
-        cfg.user_scope()?;
-        cloud_synced = rclone::remote_ok(&cfg.remote).is_ok()
-            && crate::sync::require_cloud_root(cfg).is_ok()
-            && crate::sync::move_trip_folder(cfg, old, new).unwrap_or(false);
+        if cloud_ready {
+            moved = crate::sync::move_trip_folder(cfg, old, new).unwrap_or(TripFolderMove::Failed);
+        }
+        cloud_synced = moved != TripFolderMove::Failed;
         if !cloud_synced {
             // Couldn't move your cloud folder now — offline, OR the move failed.
             // Queue the rename so a later sync replays it, and DON'T leave the trip
@@ -815,6 +823,14 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
             });
             let _ = set_trip_meta(&new_dir, "share", "unknown");
         }
+    }
+    // Who the trip is shared with follows it only with its whole cloud folder
+    // (#87); otherwise it is looked up again rather than carried over.
+    let (old_shares, new_shares) = (cfg.share_cache_path(old), cfg.share_cache_path(new));
+    if moved == TripFolderMove::Whole {
+        let _ = fs::rename(old_shares, new_shares);
+    } else {
+        let _ = fs::remove_file(old_shares);
     }
 
     Ok(MoveResult {

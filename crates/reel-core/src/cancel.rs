@@ -74,4 +74,18 @@ mod tests {
         reset_stop();
         assert!(!stopped());
     }
+
+    #[test]
+    fn a_stoppable_scope_restores_the_one_it_nests_in() {
+        assert!(!STOPPABLE.get());
+        {
+            let _outer = Stoppable::enter();
+            {
+                let _inner = Stoppable::enter();
+                assert!(STOPPABLE.get());
+            }
+            assert!(STOPPABLE.get(), "the outer job can still be stopped");
+        }
+        assert!(!STOPPABLE.get());
+    }
 }

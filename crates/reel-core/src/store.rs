@@ -245,7 +245,8 @@ pub enum PendingOp {
         rel: String,
         to_rel: Option<String>,
     },
-    /// Rename your subtree `<remote>/<old>/<user>` → `<remote>/<new>/<user>`.
+    /// Rename the trip's cloud folder `<remote>/<old>` → `<remote>/<new>`, or only
+    /// your `<old>/<user>` when `<new>` is already there (`move_trip_folder`).
     Rename { old: String, new: String },
     /// Purge your subtree of a trip deleted while offline: `<remote>/<trip>/<user>`.
     Purge { trip: String },

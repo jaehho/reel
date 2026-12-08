@@ -68,10 +68,14 @@ fn quick(args: &[&str]) -> Result<Option<Output>, String> {
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
     let status = loop {
-        if let Some(status) = child
+        let waited = child
             .try_wait()
-            .map_err(|e| format!("rclone wait failed: {e}"))?
-        {
+            .map_err(|e| format!("rclone wait failed: {e}"));
+        if waited.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(status) = waited? {
             break Some(status);
         }
         if crate::cancel::stops_here() {
@@ -160,6 +164,28 @@ pub fn lsjson(path: &str) -> Result<Vec<Value>, String> {
 
 /// Whether the cloud file or folder `path` is there: false only when rclone says
 /// it isn't, an error when rclone couldn't find out.
+/// The names of the folders directly in a cloud folder; none when it isn't there.
+pub fn dirs(path: &str) -> Result<Vec<String>, String> {
+    let out = quick(&["lsjson", "--dirs-only", path])?
+        .ok_or_else(|| format!("stopped before the cloud at {path} was listed"))?;
+    if out.status.code() == Some(EXIT_DIR_NOT_FOUND) {
+        return Ok(Vec::new());
+    }
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "couldn't list the cloud at {path} — {}",
+            why.lines().last().unwrap_or("").trim()
+        ));
+    }
+    let entries: Vec<Value> = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("couldn't read the cloud's listing of {path}: {e}"))?;
+    Ok(entries
+        .iter()
+        .filter_map(|e| e["Name"].as_str().map(str::to_string))
+        .collect())
+}
+
 pub fn exists(path: &str) -> Result<bool, String> {
     let out = quick(&["lsjson", "--stat", path])?
         .ok_or_else(|| format!("stopped before the cloud at {path} was checked"))?;

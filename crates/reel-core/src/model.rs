@@ -256,7 +256,7 @@ pub struct SyncProgress {
 }
 
 /// Summary handed back once a reconcile finishes.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResult {
     pub trip: String,
@@ -294,8 +294,6 @@ pub struct SyncPlan {
     pub replay: usize,
     /// Trips with something to move, most work first is not implied — trip order.
     pub trips: Vec<SyncPlanTrip>,
-    /// Trips whose cloud check couldn't reach the remote (nothing planned there).
-    pub offline: Vec<String>,
     /// Trips whose cloud check failed or was refused, with why (nothing planned there).
     pub failed: Vec<SyncPlanFailure>,
 }

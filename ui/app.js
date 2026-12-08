@@ -5997,8 +5997,7 @@ function syncPlanSummary(plan) {
     const where = down.trips.length > 1 ? `${down.trips.length} trips` : down.trips[0];
     bits.push(`Download ${plural(down.n, "clip")} (${fmtBytes(down.b)}) into ${where}`);
   }
-  const unchecked = plan.offline.length + plan.failed.length;
-  if (unchecked) bits.push(`couldn't check ${plural(unchecked, "trip")}`);
+  if (plan.failed.length) bits.push(`couldn't check ${plural(plan.failed.length, "trip")}`);
   return bits.join(" · ") || "Everything is already in sync — nothing to move.";
 }
 function syncPlanTotal(plan) {
@@ -6069,11 +6068,6 @@ function showSyncPlan(plan, gen) {
     if (t.pushClips) bits.push(`↑ ${plural(t.pushClips, "clip")} (${fmtBytes(t.pushBytes)})`);
     if (t.pullClips) bits.push(`↓ ${plural(t.pullClips, "clip")} (${fmtBytes(t.pullBytes)})`);
     li.append(el("span", "log-name", t.trip), el("span", "log-note tnum", bits.join("  ·  ")));
-    list.append(li);
-  }
-  for (const name of plan.offline) {
-    const li = el("li", "plan-row offline");
-    li.append(el("span", "log-name", name), el("span", "log-note", "couldn't reach the cloud"));
     list.append(li);
   }
   for (const f of plan.failed) {

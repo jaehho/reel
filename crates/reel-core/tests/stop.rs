@@ -65,4 +65,32 @@ fn an_armed_stop_keeps_a_push_from_claiming_anything() {
     let res = reel_core::push_trip(&c, "bali", |_| {}).expect("re-push ok");
     assert_eq!(res.files, 1);
     assert_eq!(res.uploaded, 2_000_000);
+
+    // Once shared, a job with a Stop button checks the cloud first; a stop that
+    // cuts that check off reads as the stop it is, not as an error.
+    let every_leg = reel_core::SyncActions {
+        push: true,
+        pull: true,
+        push_deletions: true,
+        restore_cloud: true,
+    };
+    reel_core::request_stop();
+    let pushed = reel_core::push_trip(&c, "bali", |_| {}).expect("a stopped Share");
+    assert!(pushed.stopped);
+    let synced = reel_core::reconcile(&c, "bali", every_leg, |_| {}).expect("a stopped Sync");
+    assert!(synced.stopped);
+    reel_core::plan_all(&c, |_| {}).expect("a stopped plan");
+
+    // A job with no Stop button of its own runs to its end with a stop armed.
+    let renamed = reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+    assert!(
+        renamed.cloud_synced,
+        "a stop armed elsewhere doesn't cut a rename short"
+    );
+    let cloud = d.path().join("cloud");
+    assert!(cloud.join("sumatra/jaeho/dji/DJI_0001.MP4").is_file());
+    let deleted = reel_core::delete_trip(&c, "sumatra").expect("delete");
+    reel_core::reset_stop();
+    assert!(deleted.cloud_ok, "nor a delete");
+    assert!(!cloud.join("sumatra/jaeho").exists());
 }

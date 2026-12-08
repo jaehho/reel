@@ -5751,8 +5751,14 @@ fn rename_onto_a_name_the_cloud_holds_moves_only_your_folder() {
     reel_core::push_trip(&c, "bali", |_| {}).expect("push");
     touch(&cloud.join("bali/alice/dji/DJI_0050.MP4"), 7, 100_000, 1);
     touch(&cloud.join("sumatra/bob/dji/DJI_0090.MP4"), 8, 100_000, 1);
+    fs::create_dir_all(c.share_cache_path("bali").parent().unwrap()).unwrap();
+    fs::write(c.share_cache_path("bali"), "7\talice\n").unwrap();
 
     reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+    assert!(
+        !c.share_cache_path("sumatra").exists() && !c.share_cache_path("bali").exists(),
+        "the shares stayed on the old folder, so they are looked up again"
+    );
     assert!(cloud.join("sumatra/jaeho/dji/DJI_0001.MP4").is_file());
     assert!(cloud.join("sumatra/bob/dji/DJI_0090.MP4").is_file());
     assert!(cloud.join("bali/alice/dji/DJI_0050.MP4").is_file());
@@ -5786,6 +5792,7 @@ fn a_queued_op_whose_change_already_landed_leaves_the_queue() {
         1000,
         FIRST,
     );
+    fs::create_dir_all(cloud.join("flores")).unwrap(); // a purge takes your folder alone
     let ops = [
         reel_core::store::PendingOp::Move {
             from: "bali".into(),
@@ -8518,9 +8525,9 @@ fn a_cloud_folder_that_isnt_there_is_refused_once_trips_were_shared() {
     c.remote = wrong.display().to_string();
 
     let err = reel_core::sync_status(&c, "bali", true).expect_err("a refresh");
-    assert!(err.contains("holds none of the footage"), "{err}");
+    assert!(err.contains("holds none of your footage"), "{err}");
     let err = reel_core::reconcile(&c, "bali", every_leg(), |_| {}).expect_err("a sync");
-    assert!(err.contains("isn't there"), "{err}");
+    assert!(err.contains("holds none of the trips"), "{err}");
     assert!(
         reel_core::reconcile_all(&c, |_| {}).is_err(),
         "a sync of every trip"
@@ -8576,7 +8583,7 @@ fn a_wrong_cloud_folder_that_exists_still_holds_none_of_the_trips_footage() {
     c.remote = wrong.display().to_string();
 
     let err = reel_core::reconcile(&c, "bali", every_leg(), |_| {}).expect_err("a sync");
-    assert!(err.contains("holds none of the footage"), "{err}");
+    assert!(err.contains("holds none of your footage"), "{err}");
     assert!(reel_core::push_trip(&c, "bali", |_| {}).is_err(), "a Share");
     let plan = reel_core::plan_all(&c, |_| {}).expect("the plan runs");
     assert!(
@@ -8585,13 +8592,135 @@ fn a_wrong_cloud_folder_that_exists_still_holds_none_of_the_trips_footage() {
             .any(|f| f.trip == "bali" && f.why.contains("holds none")),
         "and says why it skipped the trip, not that the cloud was unreachable"
     );
-    assert!(!plan.offline.contains(&"bali".to_string()));
     assert!(
         !wrong.join("bali/jaeho/dji/DJI_0001.MP4").exists(),
         "nothing uploaded"
     );
     assert_eq!(fs::read(c.base_path("bali")).unwrap(), base);
     assert_eq!(fs::read(c.cloud_cache_path("bali")).unwrap(), cache);
+}
+
+/// A folder under the wrong name that holds other things, as the remote's own
+/// root would, takes no first Share while trips were shared elsewhere.
+#[test]
+fn a_wrong_cloud_folder_holding_none_of_the_shared_trips_takes_no_first_share() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (lib, _cloud, mut c, _trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    let wrong = d.path().join("Reels");
+    touch(&wrong.join("notes/todo.txt"), 1, 10, 1);
+    c.remote = wrong.display().to_string();
+    let fresh = make_trip(&lib, "java");
+    touch(&fresh.join("jaeho/dji/DJI_0100.MP4"), 3, 1_000_000, 1);
+    let err = reel_core::push_trip(&c, "java", |_| {}).expect_err("a first Share");
+    assert!(err.contains("holds none of the trips"), "{err}");
+    assert!(!wrong.join("java").exists());
+}
+
+/// A trip deleted offline owes a purge of its cloud folder. Replayed under a
+/// wrong cloud folder, existing or not, the purge found nothing to purge there
+/// and left the queue, so the footage stayed in the real cloud unrecorded.
+#[test]
+fn a_queued_purge_waits_while_the_cloud_folder_is_wrong() {
+    if !have_rclone() {
+        return;
+    }
+    for wrong_exists in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let (_lib, cloud, mut c, _trip) = sync_env(d.path());
+        reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+        let real = c.remote.clone();
+        c.remote = "nosuch:cloud".into();
+        assert!(!reel_core::delete_trip(&c, "bali").expect("delete").cloud_ok);
+        let wrong = d.path().join("Reels");
+        if wrong_exists {
+            touch(&wrong.join("notes/todo.txt"), 1, 10, 1);
+        }
+        c.remote = wrong.display().to_string();
+        let _ = reel_core::reconcile_all(&c, |_| {});
+        let queued = reel_core::store::Pending::load(&c.pending_path())
+            .rows
+            .len();
+        assert_eq!(
+            queued, 1,
+            "the purge waits (wrong folder exists: {wrong_exists})"
+        );
+
+        c.remote = real;
+        reel_core::reconcile_all(&c, |_| {}).expect("the right cloud");
+        assert!(reel_core::store::Pending::load(&c.pending_path())
+            .rows
+            .is_empty());
+        assert!(!cloud.join("bali/jaeho").exists(), "and purges there");
+    }
+}
+
+/// A Move made offline leaves its clip's baseline row in the source trip until
+/// it replays. Once the replay emptied the source's cloud folder of your
+/// footage, that row read as footage the cloud had lost, and the source trip
+/// was refused for good.
+#[test]
+fn a_queued_move_that_empties_its_source_leaves_the_source_syncable() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (lib, cloud, mut c, trip) = sync_env(d.path());
+    reel_core::push_trip(&c, "bali", |_| {}).expect("push");
+    make_trip(&lib, "java");
+    let real = c.remote.clone();
+    c.remote = "nosuch:cloud".into();
+    let clip = trip.join("jaeho/dji/DJI_0001.MP4");
+    let moved = reel_core::move_clips(&c, &[clip.display().to_string()], "java").expect("move");
+    assert!(!moved.cloud_synced);
+    c.remote = real;
+
+    let swept = reel_core::reconcile_all(&c, |_| {}).expect("sweep");
+    assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+    assert!(cloud.join("java/jaeho/dji/DJI_0001.MP4").is_file());
+    assert!(reel_core::sync_status(&c, "bali", true).is_ok());
+    let base = |t: &str| reel_core::store::FileSet::load(&c.base_path(t));
+    assert!(
+        !base("bali").contains("jaeho/dji/DJI_0001.MP4"),
+        "its row left with it"
+    );
+    assert!(base("java").contains("jaeho/dji/DJI_0001.MP4"));
+}
+
+/// A friend may take all of their footage away from a trip that holds none of
+/// yours; that is theirs to do, not a wrong cloud folder. Renamed, such a trip
+/// takes its cloud folder along, as a shared one does.
+#[test]
+fn a_trip_of_friends_footage_alone_syncs_after_they_take_it_away_and_after_a_rename() {
+    if !have_rclone() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let cloud = d.path().join("cloud");
+    let mut c = cfg(&lib, &d.path().join("state"), None);
+    c.remote = cloud.display().to_string();
+    make_trip(&lib, "bali");
+    touch(&cloud.join("bali/alice/dji/DJI_0050.MP4"), 7, 100_000, 1);
+    touch(&cloud.join("bali/bob/dji/DJI_0051.MP4"), 8, 100_000, 1);
+    reel_core::pull_person(&c, "bali", "alice", |_| {}).expect("pull");
+
+    let r = reel_core::rename_trip(&c, "bali", "sumatra").expect("rename");
+    assert!(r.cloud_synced);
+    assert!(cloud.join("sumatra/bob/dji/DJI_0051.MP4").is_file());
+    let s = reel_core::sync_status(&c, "sumatra", true).expect("synced after the rename");
+    assert_eq!(s.to_pull.len(), 1, "bob's clip, still offered");
+
+    fs::remove_dir_all(cloud.join("sumatra/alice")).unwrap();
+    let s = reel_core::sync_status(&c, "sumatra", true).expect("synced after alice left");
+    assert_eq!(
+        s.deleted_upstream.len(),
+        1,
+        "alice's clip, removed upstream"
+    );
 }
 
 /// A trip shared before baselines were kept has only its share flag to say its

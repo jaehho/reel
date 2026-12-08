@@ -63,7 +63,7 @@ A Cargo workspace (same shape as `hypr-tools`):
 
 The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
 `REEL_USER`, `REEL_SESSION_GAP`, `DJI_SD`/`GOPRO_SD`); see
-`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. While it isn't there at all though trips were shared to it, Sync, Share, Rename and Move write nothing to the cloud and say so, so that nothing makes the folder under the wrong name; before anything was shared a missing folder is just a new cloud, and the first Share makes it.
+`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. While it holds none of the trips this computer shared or synced there (a folder that isn't there holds none), Sync and Share write nothing to the cloud and say so, and Rename and Move leave their cloud moves queued, so that nothing writes under the wrong folder; before anything was shared any folder will do, and the first Share makes it.
 
 ## Roadmap
 
@@ -142,8 +142,9 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   baseline, so a post-share import stops falsely reading as safe. **Rename** moves
   the trip's whole cloud folder in one server-side move, so the people it's shared
   with keep it, friends' footage included: Nextcloud keys a share to the folder's
-  file id, which the move keeps (checked on the author's server). When the new name
-  is already in the cloud only your own subfolder moves, since a move into an
+  file id, which the move keeps (checked on the author's server); a trip of
+  friends' footage alone takes its folder along too. When the new name is
+  already in the cloud only your own subfolder moves, since a move into an
   existing folder merges file by file and the shares stay on the old one. Share,
   Cut and Sync run in the
   background, so an op that moves or removes a trip's files (Rename, Move all,
@@ -151,14 +152,17 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   is working on that trip and says which; try again once it finishes. A quick
   cloud call (a move, a delete, a listing) gives up within about a minute when the
   server stops answering (15 s to connect, 30 s without data, two tries; rclone's
-  own defaults allow about 50 minutes), and inside Sync, Share or Pull **Stop**
+  own defaults allow about 50 minutes), and inside Sync or Share **Stop**
   ends one at once. A queued op whose change is already in the cloud, as when a
-  call was cut off after the server acted, leaves the queue on the next Sync.
-  **A trip's cloud folder holding none of the footage this computer last saw
-  there** (its baseline, or its share flag for a trip shared before baselines were
-  kept) stops Sync and Share for that trip rather than reading as a cloud emptied
-  on purpose, which would forget every freed clip's cloud copy and re-upload the
-  rest; most often `REEL_REMOTE` names the wrong folder. If you emptied the
+  call was cut off after the server acted, leaves the queue on the next Sync, and
+  a replay that gets no answer leaves the rest of the queue for the next one.
+  **A trip's cloud folder holding none of your footage though this computer last
+  saw some there** (in its baseline, or by its share flag for a trip shared before
+  baselines were kept) stops Sync and Share for that trip rather than reading as
+  a cloud emptied on purpose, which would forget every freed clip's cloud copy and
+  re-upload the rest; most often `REEL_REMOTE` names the wrong folder. A friend
+  taking all of their footage away from a trip that holds none of yours is
+  theirs to do, and reads as removed upstream. If you emptied the
   trip's cloud folder on purpose, empty its baseline
   (`: > ~/.local/state/reel/synced/<trip>.tsv`) and Sync or Share again. Engine in
   `sync.rs` / `store.rs` / `busy.rs`, headlessly tested.
