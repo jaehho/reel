@@ -36,11 +36,16 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 
 // ---- formatting ----
+// Sizes under 10 MiB keep a decimal, and under 1 MiB count KiB, as fmtRate does:
+// a photo read "0 MiB", and three trips of 1.3 MiB read "1 MiB" each under a
+// "4 MiB" total.
 function fmtBytes(b) {
   const gib = b / 1073741824;
   if (gib >= 1) return `${gib.toFixed(1)} GiB`;
   const mib = b / 1048576;
-  return `${mib.toFixed(0)} MiB`;
+  if (mib >= 10) return `${mib.toFixed(0)} MiB`;
+  if (mib >= 1) return `${mib.toFixed(1)} MiB`;
+  return `${Math.round(b / 1024)} KiB`;
 }
 
 // Transfer rate, precise enough that a slow upload doesn't read as "0 MiB/s".
@@ -391,7 +396,7 @@ function sessionStatus(s) {
   // nothing imported yet → import it all
   if (c.imp === 0) {
     return {
-      chips: [{ cls: "new", text: `● ${plural(c.newN, "clip")} new` }],
+      chips: [{ cls: "new", text: `● ${c.newN} new` }],
       action: "Import →",
       act: "import",
     };
@@ -421,8 +426,8 @@ function sessionStatus(s) {
   // mixed: some imported, some still new
   return {
     chips: [
-      { cls: "new", text: `● ${plural(c.newN, "clip")} new` },
-      { cls: "owned", text: `${plural(c.imp, "clip")} ${where}` },
+      { cls: "new", text: `● ${c.newN} new` },
+      { cls: "owned", text: `${c.imp} ${where}` },
       ...disc,
     ],
     action: "Import new →",
@@ -4602,7 +4607,7 @@ function mkLane(lane, li) {
     const bits = [];
     if (t.marks) bits.push(`${t.marks} mark${t.marks === 1 ? "" : "s"}`);
     if (t.clips) bits.push(`${t.clips} cut${t.clips === 1 ? "" : "s"}`);
-    bits.push(fmtBytes(t.bytes));
+    if (t.bytes) bits.push(fmtBytes(t.bytes));
     const span = t.from && t.to && t.from !== t.to ? `${t.from} → ${t.to}` : t.from || t.to || "";
     if (span) bits.push(span);
     id.append(el("div", "org-lane-facts tnum", bits.join(" · ")));
@@ -4620,7 +4625,10 @@ function mkLane(lane, li) {
   head.append(id, menuBtn);
 
   const clips = el("div", "org-lane-clips");
-  if (!lane.clips.length) clips.append(el("div", "org-lane-empty", "empty"));
+  // An archived trip's lane has nothing here to drag, but its footage isn't
+  // gone: say where it is, as its card does.
+  const none = t?.state === "archived" ? `archived · ${t.sync.cloudOnly} in cloud` : "empty";
+  if (!lane.clips.length) clips.append(el("div", "org-lane-empty", none));
   else {
     let prevDay = null;
     lane.clips.forEach((c, idx) => {
