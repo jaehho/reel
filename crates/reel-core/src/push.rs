@@ -225,7 +225,25 @@ pub(crate) fn doubled_paths_advice(cfg: &Config, trip: &str) -> String {
 pub fn push_trip(
     cfg: &Config,
     trip: &str,
+    on: impl FnMut(PushProgress),
+) -> Result<PushResult, String> {
+    push(cfg, trip, on, false)
+}
+
+/// [`push_trip`] for a Sync, which has checked the cloud folder already.
+pub(crate) fn push_checked_trip(
+    cfg: &Config,
+    trip: &str,
+    on: impl FnMut(PushProgress),
+) -> Result<PushResult, String> {
+    push(cfg, trip, on, true)
+}
+
+fn push(
+    cfg: &Config,
+    trip: &str,
     mut on: impl FnMut(PushProgress),
+    root_checked: bool,
 ) -> Result<PushResult, String> {
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
@@ -247,7 +265,13 @@ pub fn push_trip(
         ));
     }
     let checked = rclone::remote_ok(&cfg.remote)
-        .and_then(|()| crate::sync::require_cloud_root(cfg))
+        .and_then(|()| {
+            if root_checked {
+                Ok(())
+            } else {
+                crate::sync::require_cloud_root(cfg)
+            }
+        })
         .and_then(|()| crate::sync::require_trip_footage_now(cfg, trip));
     match checked {
         // A stop ends a cloud call with an error; it is reported as the stop it is.

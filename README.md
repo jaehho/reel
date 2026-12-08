@@ -63,7 +63,7 @@ A Cargo workspace (same shape as `hypr-tools`):
 
 The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
 `REEL_USER`, `REEL_SESSION_GAP`, `DJI_SD`/`GOPRO_SD`); see
-`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. While it holds none of the trips this computer shared or synced there (a folder that isn't there holds none, and a trip folder there counts only if your folder in it holds a file, checked in up to three of them), Sync and Share write nothing to the cloud and say so, and Rename and Move leave their cloud moves queued, so that nothing writes under the wrong folder; before anything was shared any folder will do, and the first Share makes it.
+`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. While it holds none of the trips this computer shared or synced there (a folder that isn't there holds none; while trips this computer synced list footage of yours, one of them must be there with a file in your folder, asked of up to three; a trip a queued rename or delete still has to reach isn't asked), Sync and Share write nothing to the cloud and say so, and Rename and Move leave their cloud moves queued, so that nothing writes under the wrong folder; before anything was shared any folder will do, and the first Share makes it.
 
 ## Roadmap
 
@@ -173,7 +173,9 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   taking all of their footage away from a trip that holds none of yours is
   theirs to do, and reads as removed upstream. If you emptied the
   trip's cloud folder on purpose, empty its baseline
-  (`: > ~/.local/state/reel/synced/<trip>.tsv`) and Sync or Share again. Engine in
+  (`: > ~/.local/state/reel/synced/<trip>.tsv`) and Sync or Share again; the
+  same goes for every trip you emptied when the check of the whole cloud
+  folder refuses. Engine in
   `sync.rs` / `store.rs` / `busy.rs`, headlessly tested.
 - [x] **8 — Per-trip sharing**: share one trip's cloud folder with specific people
   instead of exposing the whole cloud. A per-trip **Sharing panel** (⋯ → Sharing…)

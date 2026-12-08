@@ -111,4 +111,28 @@ fn an_armed_stop_keeps_a_push_from_claiming_anything() {
     let deleted = reel_core::delete_trip(&c, "sumatra").expect("delete");
     assert!(deleted.cloud_ok, "and a delete");
     assert!(!cloud.join("sumatra/jaeho").exists());
+
+    // Stop pressed in the Sync dialog, as a sweep or a plan reports its first
+    // trip, ends it there: each runs as a job of its own.
+    for trip in ["java", "lombok"] {
+        let dir = lib.join(trip);
+        fs::create_dir_all(dir.join("jaeho/dji")).unwrap();
+        fs::write(dir.join(".reel"), "reel project\n").unwrap();
+        fs::write(dir.join("jaeho/dji/DJI_0002.MP4"), [2; 1000]).unwrap();
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    let swept = reel_core::reconcile_all(&c, |p| {
+        reached.insert(p.trip);
+        reel_core::request_stop();
+    })
+    .expect("a stopped sweep");
+    assert!(swept.stopped);
+    assert_eq!(reached.len(), 1, "the sweep went no further: {reached:?}");
+    let mut reached = std::collections::BTreeSet::new();
+    reel_core::plan_all(&c, |p| {
+        reached.insert(p.trip);
+        reel_core::request_stop();
+    })
+    .expect("a stopped plan");
+    assert_eq!(reached.len(), 1, "nor the plan: {reached:?}");
 }

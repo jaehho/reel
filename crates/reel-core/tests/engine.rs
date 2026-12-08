@@ -8933,8 +8933,18 @@ fn a_wrong_cloud_folder_holding_none_of_the_shared_trips_takes_no_first_share() 
     assert!(!wrong.join("java").exists());
 
     // Nor one that holds a folder named like a shared trip, with none of your
-    // footage in it (#95).
+    // footage in it (#95)…
     touch(&wrong.join("bali/bob/dji/DJI_0900.MP4"), 4, 1_000, 1);
+    let err = reel_core::push_trip(&c, "java", |_| {}).expect_err("a first Share");
+    assert!(err.contains("holds none of the trips"), "{err}");
+    assert!(!wrong.join("java").exists());
+
+    // …or only a trip known by its share flag, as a friend's trip shared with
+    // you lands at the top of your cloud, while your trips aren't there.
+    fs::remove_dir_all(wrong.join("bali")).unwrap();
+    let flagged = make_trip(&lib, "lombok");
+    fs::write(flagged.join(".reel"), "reel project\nshare=shared\n").unwrap();
+    touch(&wrong.join("lombok/bob/dji/DJI_0901.MP4"), 5, 1_000, 1);
     let err = reel_core::push_trip(&c, "java", |_| {}).expect_err("a first Share");
     assert!(err.contains("holds none of the trips"), "{err}");
     assert!(!wrong.join("java").exists());

@@ -353,13 +353,14 @@ pub(crate) fn require_cloud_root(cfg: &Config) -> Result<(), String> {
         .into_iter()
         .filter(|d| known.contains(d))
         .collect();
-    if !present.is_empty() && holds_your_footage(cfg, root, &present)? {
+    if !present.is_empty() && holds_your_footage(cfg, root, &known, &present)? {
         return Ok(());
     }
     Err(format!(
         "The cloud folder {root} holds none of the trips this computer shared or synced there, \
-         so reel changed nothing. Set REEL_REMOTE to the folder that holds your trips, then \
-         start reel again."
+         or none of your footage in them, so reel changed nothing. Set REEL_REMOTE to the folder \
+         that holds your trips, then start reel again; if you emptied your trips' cloud folders \
+         on purpose, see Sync in reel's README."
     ))
 }
 
@@ -367,26 +368,35 @@ pub(crate) fn require_cloud_root(cfg: &Config) -> Result<(), String> {
 /// that footage removed from one trip by hand doesn't refuse the whole cloud.
 const TRIPS_SAMPLED: usize = 3;
 
-/// Whether your folder in one of `trips`, folders found at `root` whose
-/// baselines list footage of yours, holds any file (#95): a wrong folder can
-/// hold a folder named like one of your trips, but not your footage in it.
-/// Any file, not one the baseline names, since a mend renames clips in the
-/// cloud by hand. Trips known only by a share flag or a queued op list no
-/// footage, so with none other their names are taken on trust.
-fn holds_your_footage(cfg: &Config, root: &str, trips: &[String]) -> Result<bool, String> {
+/// Whether your folder in one of `present`, the `known` trips found at `root`,
+/// holds any file (#95): a wrong folder can hold a folder named like one of
+/// your trips, but not your footage in it. Asked of trips whose baselines list
+/// footage of yours, any file, not one the baseline names, since a mend renames
+/// clips in the cloud by hand; none, while known trips list footage of yours,
+/// reads as a wrong folder. A trip a queued op still has to reach may not hold
+/// its footage yet, so it isn't asked. With no known trip listing footage of
+/// yours (all known by a share flag or a queued op), names are taken on trust.
+fn holds_your_footage(
+    cfg: &Config,
+    root: &str,
+    known: &HashSet<String>,
+    present: &[String],
+) -> Result<bool, String> {
+    let pending = Pending::load(&cfg.pending_path());
     let mine = format!("{}/", cfg.user);
-    let yours = trips.iter().filter(|trip| {
+    let lists_yours = |trip: &&String| {
         let base = FileSet::load(&cfg.base_path(trip));
-        base.files.keys().any(|rel| rel.starts_with(&mine))
-    });
-    let mut asked = 0;
-    for trip in yours.take(TRIPS_SAMPLED) {
+        !is_migrating(&pending, trip) && base.files.keys().any(|rel| rel.starts_with(&mine))
+    };
+    if !known.iter().any(|trip| lists_yours(&trip)) {
+        return Ok(true);
+    }
+    for trip in present.iter().filter(lists_yours).take(TRIPS_SAMPLED) {
         if !rclone::lsjson(&format!("{root}/{trip}/{}", cfg.user))?.is_empty() {
             return Ok(true);
         }
-        asked += 1;
     }
-    Ok(asked == 0)
+    Ok(false)
 }
 
 /// The trips whose folders this computer last saw in the cloud: each with a
@@ -1005,7 +1015,7 @@ fn reconcile_trip(
     let mut deleted = 0usize;
 
     if actions.push && !status.to_push.is_empty() {
-        let r = crate::push::push_trip(cfg, trip, |p| {
+        let r = crate::push::push_checked_trip(cfg, trip, |p| {
             on(SyncProgress {
                 phase: SyncPhase::Push,
                 file: p.file,
