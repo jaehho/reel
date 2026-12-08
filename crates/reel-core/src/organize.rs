@@ -266,7 +266,12 @@ fn move_sidecars(master_src: &Path, master_dst: &Path, lib: &Path) {
 fn move_cached_proxy(p: &Plan, dst_dir: &Path) {
     let from = proxy_path(&p.master_src, &p.src_dir);
     if from.is_file() {
-        let _ = relocate(&from, &proxy_path(&p.master_dst, dst_dir));
+        let to = proxy_path(&p.master_dst, dst_dir);
+        let _ = relocate(&from, &to);
+        let _ = relocate(
+            &crate::media::proxy_source_path(&from),
+            &crate::media::proxy_source_path(&to),
+        );
     }
 }
 

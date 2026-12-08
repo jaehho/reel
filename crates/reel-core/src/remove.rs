@@ -170,7 +170,7 @@ pub fn delete_clips(cfg: &Config, masters: &[String]) -> Result<DeleteResult, St
         bytes += d.bytes;
         remove_sidecars(&d.path);
         let trip_dir = cfg.lib.join(&d.trip);
-        let _ = std::fs::remove_file(proxy_path(&d.path, &trip_dir));
+        crate::media::remove_proxy(&proxy_path(&d.path, &trip_dir));
 
         // cloud: your own footage is erased there too; a friend's is left alone, and
         // a stray has no cloud path to touch.

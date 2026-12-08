@@ -1,7 +1,7 @@
 //! Headless engine tests — the Rust port of the original script's smoke tests.
 
 use reel_core::config::Config;
-use reel_core::ledger::Ledger;
+use reel_core::ledger::{Ledger, LedgerRow};
 use reel_core::media::{captured_at, fileid_of, kind_of, Kind};
 use reel_core::model::{ClipRef, TripState};
 use reel_core::sessions::{cluster_sessions, ClipRec};
@@ -7598,12 +7598,116 @@ fn a_heic_photo_gets_a_jpeg_proxy_and_a_jpeg_needs_none() {
     assert_eq!(reel_core::ensure_proxy(&c, "trip", &jpeg).unwrap(), jpeg);
 }
 
+fn lavfi_video(out: &Path, source: &str) {
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(out)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+fn set_mtime(path: &Path, at: std::time::SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(at))
+        .unwrap();
+}
+
+/// A master replaced by another file that kept an older time (`cp -p`, `rsync
+/// -a`, a re-pull) or one dated ahead of the clock went on playing the proxy
+/// and showing the poster of the clip it replaced, as long as the proxy was the
+/// newer file (#82). The size and time recorded with each proxy catch both.
+#[test]
+fn a_master_replaced_by_an_older_dated_file_drops_its_proxy_and_poster() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping replaced master test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let trip = make_trip(&lib, "trip");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let master = trip.join("jaeho/dji/DJI_0001.MP4");
+    lavfi_video(&master, "testsrc=size=160x120:rate=15:duration=1");
+    let id = fileid_of(&master).unwrap();
+    Ledger::update(&c.ledger_path(), |l| {
+        l.upsert(LedgerRow {
+            id: id.clone(),
+            trip: "trip".into(),
+            person: "jaeho".into(),
+            camera: "dji".into(),
+            base: "DJI_0001.MP4".into(),
+            bytes: fs::metadata(&master).unwrap().len().to_string(),
+            captured: FIRST.to_string(),
+            imported_at: "0".into(),
+            blake3: String::new(),
+        });
+    })
+    .unwrap();
+    let proxy = reel_core::ensure_proxy(&c, "trip", &master).expect("a proxy");
+    let clip = || {
+        reel_core::review_playlist(&c, "trip")
+            .unwrap()
+            .clips
+            .remove(0)
+    };
+    assert!(clip().proxied);
+    assert_eq!(clip().fileid, id, "the ledger's id keys its poster");
+
+    // Another clip copied over it with its older time kept.
+    let other = d.path().join("other.MP4");
+    lavfi_video(&other, "testsrc2=size=200x150:rate=15:duration=2");
+    fs::copy(&other, &master).unwrap();
+    set_mtime(&master, UNIX_EPOCH + Duration::from_secs(FIRST as u64));
+    assert!(
+        fs::metadata(&proxy).unwrap().modified().unwrap()
+            > fs::metadata(&master).unwrap().modified().unwrap()
+    );
+    assert!(!clip().proxied, "the replaced clip's proxy isn't played");
+    assert_ne!(clip().fileid, id, "nor is its poster shown");
+    reel_core::ensure_proxy(&c, "trip", &master).expect("made again");
+    assert!(clip().proxied);
+
+    // And again with a file dated ahead of the clock, which any proxy is older than.
+    lavfi_video(&other, "testsrc=size=240x180:rate=15:duration=1");
+    fs::copy(&other, &master).unwrap();
+    set_mtime(
+        &master,
+        std::time::SystemTime::now() + Duration::from_secs(8 * 3600),
+    );
+    assert!(!clip().proxied);
+    reel_core::ensure_proxy(&c, "trip", &master).expect("made again");
+    assert!(clip().proxied, "and kept once made from it");
+}
+
+/// Proxies made before their masters' stamps were kept stay in use while they
+/// are no older than their masters, so an update doesn't remake every proxy;
+/// a raw photo's is made again, since it was ffmpeg's dark rendering (#85).
+#[test]
+fn a_proxy_made_before_stamps_were_kept_stays_unless_it_is_a_raw_photos() {
+    use reel_core::media::{proxy_is_current, proxy_path};
+    let d = tempfile::tempdir().unwrap();
+    let trip = make_trip(&d.path().join("Videos"), "trip");
+    let video = trip.join("jaeho/dji/DJI_0001.MP4");
+    let dng = trip.join("jaeho/drone/DJI_0002.DNG");
+    for m in [&video, &dng] {
+        touch(m, 1, 1000, FIRST);
+        touch(&proxy_path(m, &trip), 2, 100, FIRST + 60);
+    }
+    assert!(proxy_is_current(&proxy_path(&video, &trip), &video));
+    assert!(!proxy_is_current(&proxy_path(&dng, &trip), &dng));
+}
+
 /// A photo's JPEG proxy moves with it and goes when it is deleted, and never takes
 /// the name of a Live Photo's video proxy beside it: delete and Move knew only
 /// video proxies, so a deleted HEIC removed its MOV's proxy and left its own.
 #[test]
 fn a_photos_proxy_moves_and_goes_with_it_and_spares_its_live_videos() {
-    use reel_core::media::proxy_path;
+    use reel_core::media::{proxy_path, proxy_source_path};
     let d = tempfile::tempdir().unwrap();
     let lib = d.path().join("Videos");
     let c = cfg(&lib, &d.path().join("state"), None);
@@ -7616,6 +7720,7 @@ fn a_photos_proxy_moves_and_goes_with_it_and_spares_its_live_videos() {
     for (i, m) in [&moved, &gone, &live].into_iter().enumerate() {
         touch(m, i as u8, 1000, FIRST);
         touch(&proxy_path(m, &bali), 0xC0 + i as u8, 100, FIRST);
+        fs::write(proxy_source_path(&proxy_path(m, &bali)), "1000 0").unwrap();
     }
     assert_ne!(proxy_path(&gone, &bali), proxy_path(&live, &bali));
 
@@ -7626,10 +7731,18 @@ fn a_photos_proxy_moves_and_goes_with_it_and_spares_its_live_videos() {
         proxy_path(&there, &java).is_file(),
         "the proxy moved with it"
     );
+    assert!(
+        proxy_source_path(&proxy_path(&there, &java)).is_file(),
+        "and its stamp"
+    );
     assert!(!proxy_path(&moved, &bali).exists());
 
     reel_core::delete_clips(&c, &[gone.display().to_string()]).expect("delete ok");
     assert!(!proxy_path(&gone, &bali).exists(), "its proxy went with it");
+    assert!(
+        !proxy_source_path(&proxy_path(&gone, &bali)).exists(),
+        "and its stamp"
+    );
     assert!(
         proxy_path(&live, &bali).is_file(),
         "the Live Photo's video kept its own"

@@ -22,8 +22,8 @@
 
 use crate::config::Config;
 use crate::media::{
-    has_ext, is_photo, native_proxy_of, proxy_ext, proxy_is_current, proxy_path, quick_fileid,
-    shown_as_is, under,
+    has_ext, is_photo, master_stamp, native_proxy_of, proxy_ext, proxy_is_current, proxy_path,
+    proxy_source_path, quick_fileid, shown_as_is, under, RAW_EXT,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -86,6 +86,7 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if proxy_is_current(out, master) {
         return Ok(out.to_path_buf());
     }
+    let source = master_stamp(master);
     let parent = out.parent().ok_or("no proxy dir")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("couldn't make proxy dir: {e}"))?;
     crate::store::sweep_stale_partials(parent);
@@ -99,7 +100,7 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
             .status()
             .is_ok_and(|s| s.success());
     if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
-        return publish(&tmp, out);
+        return publish(&tmp, out, source);
     }
     let _ = std::fs::remove_file(&tmp);
     Err(format!("ffmpeg couldn't read {}", master.display()))
@@ -121,10 +122,6 @@ fn shot_with(native: &Path, master: &Path) -> bool {
 /// unset, ffmpeg aims at a bitrate instead, which on a 12 MP photo came to about
 /// 8, blocky at Review's zoom (#80); 3 measured within sight of the source.
 const PHOTO_QUALITY: &str = "3";
-
-/// The raw photo kinds reel takes, whose sensor data ffmpeg either can't read (a
-/// tiled DNG, as DJI's drones write since about 2023) or renders flat and dark.
-const RAW_EXT: &[&str] = &["dng"];
 
 /// Copy the JPEG preview the camera embedded in the raw photo `master` to `out`:
 /// the camera's own rendering, as a raw viewer's fast previews are. LibRaw's
@@ -157,11 +154,21 @@ fn raw_preview(master: &Path, out: &Path) -> bool {
 
 /// Give a built proxy its name once it is on disk, so a power cut can't leave an
 /// empty file there that every later call takes for a built one.
-fn publish(tmp: &Path, out: &Path) -> Result<PathBuf, String> {
+/// Put the finished proxy `tmp` at `out` and record beside it `source`, the
+/// stamp its master had when the build began, so a master changed meanwhile
+/// reads as changed.
+fn publish(tmp: &Path, out: &Path, source: Option<String>) -> Result<PathBuf, String> {
     let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
     let f = std::fs::File::open(tmp).map_err(save)?;
     crate::durable::sync_file(&f, tmp).map_err(save)?;
     std::fs::rename(tmp, out).map_err(save)?;
+    let stamp = proxy_source_path(out);
+    match source {
+        Some(source) => std::fs::write(&stamp, source).map_err(save)?,
+        None => {
+            let _ = std::fs::remove_file(&stamp);
+        }
+    }
     if let Some(dir) = out.parent() {
         let _ = crate::durable::sync_dir(dir);
     }
@@ -176,6 +183,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if proxy_is_current(out, master) {
         return Ok(out.to_path_buf());
     }
+    let stamp = master_stamp(master);
 
     // Prefer a native proxy as the source: it's small and already 720p H.264, so
     // it decodes cheaply. Else fall back to the master.
@@ -248,7 +256,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("ffmpeg won't start: {e} (is it installed?)"))?;
 
     if output.status.success() && tmp.is_file() {
-        publish(&tmp, out)
+        publish(&tmp, out, stamp)
     } else {
         let _ = std::fs::remove_file(&tmp);
         // Surface ffmpeg's own reason (last stderr line) so a failure is diagnosable.

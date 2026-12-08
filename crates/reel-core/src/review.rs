@@ -142,9 +142,12 @@ pub fn review_playlist(cfg: &Config, trip: &str) -> Result<Playlist, String> {
             let bytes = std::fs::metadata(m).map(|x| x.len()).unwrap_or(0);
             // Ledger id (content-addressed, shares posters with the card copy)
             // when we have it; otherwise a cheap stat-based id so an un-ledgered
-            // trip still opens instantly.
+            // trip still opens instantly. A ledger id made from another size
+            // is a file replaced outside reel, whose poster would be the old
+            // clip's (#82).
             let fileid = id_by_path
                 .get(m)
+                .filter(|id| crate::media::fileid_size(id) == Some(bytes))
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| quick_fileid(m));
             // Provenance: the person folder this master sits in (`<trip>/<person>/…`).
