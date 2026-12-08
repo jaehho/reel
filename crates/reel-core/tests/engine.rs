@@ -7723,7 +7723,10 @@ fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
         "its poster was kept"
     );
     // The record is no footage of the trip's, so it doesn't keep a merge's source
-    // from folding away once the photo still here has moved.
+    // from folding away once your clip, brought back, and the photo still here
+    // have moved (Mina's stays hers in the cloud).
+    reel_core::restore(&c, "bali", &["jaeho/gopro/GX010001.MP4".into()], |_| {})
+        .expect("restore ok");
     make_trip(&c.lib, "java");
     reel_core::merge_trips(&c, "bali", "java").expect("merge ok");
     assert!(!c.lib.join("bali").exists(), "bali folded into java");
@@ -8153,4 +8156,191 @@ fn a_sync_of_a_trip_that_is_gone_makes_nothing() {
     let e = reel_core::reconcile(&c, "gone", acts, |_| {}).unwrap_err();
     assert_eq!(e, "no such trip: gone");
     assert!(!lib.join("gone").exists());
+}
+
+/// Move all removed the emptied source trip but left its baseline and cached
+/// listing under a name no trip had, for a trip made later under it to take over
+/// (found by a stress run, #84).
+#[test]
+fn move_all_drops_the_baseline_and_listing_of_the_trip_it_empties() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping Move all records test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::sync_status(&c, "bali", true).expect("listing ok");
+    assert!(c.base_path("bali").is_file() && c.cloud_cache_path("bali").is_file());
+
+    reel_core::merge_trips(&c, "bali", "java").expect("Move all ok");
+    assert!(!c.lib.join("bali").exists());
+    assert!(!c.base_path("bali").exists(), "baseline left behind");
+    assert!(
+        !c.cloud_cache_path("bali").exists(),
+        "cached listing left behind"
+    );
+    assert!(reel_core::sync_status(&c, "java", true).unwrap().in_sync);
+}
+
+/// Move all carried only the clips that were here, and removed the source trip
+/// with its archived clips still in the cloud under the old name, where no trip
+/// showed them or offered to bring them back (#83). It refuses instead.
+#[test]
+fn move_all_refuses_while_your_clips_of_the_trip_are_only_in_the_cloud() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping Move all archived test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    let later = card.with_file_name("GX010002.MP4");
+    touch(&later, 0xA2, 2_000, FIRST + 60);
+    reel_core::import_window(&c, "bali", FIRST + 60, FIRST + 60, |_| {}).unwrap();
+    let here = c.lib.join("bali/jaeho/gopro/GX010002.MP4");
+    assert!(here.is_file());
+
+    let e = reel_core::merge_trips(&c, "bali", "java").unwrap_err();
+    assert!(e.contains("1 of your clips only in the cloud"), "{e}");
+    assert!(
+        here.is_file() && !c.lib.join("java").exists(),
+        "nothing moved"
+    );
+}
+
+/// Delete and rename returned early when the ledger couldn't be written, before
+/// they dropped or moved the trip's baseline and cached listing, leaving them
+/// under a name no trip had (#84).
+#[test]
+fn a_trips_records_follow_its_folder_even_when_the_ledger_cant_be_written() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    for trip in ["bali", "java"] {
+        touch(
+            &make_trip(&lib, trip).join("jaeho/dji/DJI_0001.MP4"),
+            0x11,
+            1000,
+            FIRST,
+        );
+        for p in [c.base_path(trip), c.cloud_cache_path(trip)] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "").unwrap();
+        }
+    }
+    fs::create_dir_all(c.ledger_path()).unwrap();
+
+    let e = reel_core::rename_trip(&c, "bali", "lombok").unwrap_err();
+    assert!(e.contains("couldn't update the ledger"), "{e}");
+    assert!(c.base_path("lombok").is_file() && c.cloud_cache_path("lombok").is_file());
+    assert!(!c.base_path("bali").exists() && !c.cloud_cache_path("bali").exists());
+
+    let e = reel_core::delete_trip(&c, "java").unwrap_err();
+    assert!(e.contains("couldn't update the ledger"), "{e}");
+    assert!(!c.base_path("java").exists() && !c.cloud_cache_path("java").exists());
+}
+
+/// A clip moved out of a trip offline stays in the trip's baseline and cloud
+/// until the move replays, and read as one of the trip's clips freed here, still
+/// in the cloud: Move all refused for it, and bringing it back would have made a
+/// second copy.
+#[test]
+fn a_clip_moved_out_offline_is_not_counted_freed_in_the_trip_it_left() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping offline move out test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000, FIRST);
+    touch(
+        &card.with_file_name("GX010002.MP4"),
+        0xA2,
+        2_000,
+        FIRST + 60,
+    );
+    reel_core::import_window(&c, "bali", FIRST, FIRST + 60, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::sync_status(&c, "bali", true).expect("listing ok");
+    let mut c_off = c.clone();
+    c_off.remote = "reel_absent_remote_z:cloud".into();
+    let moved = c.lib.join("bali/jaeho/gopro/GX010001.MP4");
+    let r = reel_core::move_clips(&c_off, &[moved.display().to_string()], "java").unwrap();
+    assert!(!r.cloud_synced, "the cloud move is queued");
+
+    assert!(reel_core::cloud_clips(&c, "bali").unwrap().clips.is_empty());
+    reel_core::merge_trips(&c_off, "bali", "java").expect("Move all ok");
+    assert!(c.lib.join("java/jaeho/gopro/GX010002.MP4").is_file());
+}
+
+/// With the trip's baseline and cached listing lost, nothing but the ledger
+/// recorded its archived clip, and Move all went through and left it in the
+/// cloud under the old name.
+#[test]
+fn move_all_counts_archived_clips_only_the_ledger_records() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping lost records test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let c = archive_one_clip(d.path(), &d.path().join("cloud"), |_| {});
+    let _ = fs::remove_file(c.base_path("bali"));
+    let _ = fs::remove_file(c.cloud_cache_path("bali"));
+    let card = d.path().join("other/card/DCIM/GX010002.MP4");
+    touch(&card, 0xA2, 2_000, FIRST + 60);
+    reel_core::import_window(&c, "bali", FIRST + 60, FIRST + 60, |_| {}).unwrap();
+
+    let e = reel_core::merge_trips(&c, "bali", "java").unwrap_err();
+    assert!(e.contains("1 of your clips only in the cloud"), "{e}");
+}
+
+/// Delete drops the trip's cached listing under the lock a listing holds across
+/// its fetch, so it waits out a listing in flight. The ledger and tombstones are
+/// written before that wait, so a quit during it doesn't lose them.
+#[test]
+fn delete_records_the_ledger_and_tombstones_before_it_waits_on_a_listing() {
+    let d = tempfile::tempdir().unwrap();
+    let card = d.path().join("card/DCIM");
+    let c = cfg(
+        &d.path().join("Videos"),
+        &d.path().join("state"),
+        Some(card.clone()),
+    );
+    touch(&card.join("DJI_0001.MP4"), 0xA1, 2_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    let cache = c.cloud_cache_path("bali");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, "").unwrap();
+
+    let listing = reel_core::store::listing_guard(&[&cache]);
+    let deleting = {
+        let c = c.clone();
+        std::thread::spawn(move || reel_core::delete_trip(&c, "bali").map(|_| ()))
+    };
+    let mut recorded = false;
+    for _ in 0..200 {
+        let ledger = Ledger::load(&c.ledger_path());
+        if ledger.rows.is_empty() && c.tombstones_path().is_file() {
+            recorded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cache.is_file(), "still waiting on the listing");
+    drop(listing);
+    deleting.join().unwrap().expect("delete ok");
+    assert!(
+        recorded,
+        "the ledger and tombstones were written before the wait"
+    );
+    assert!(!cache.exists());
 }

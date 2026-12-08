@@ -125,8 +125,11 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   footage down from the cloud into a trip; a per-clip provenance badge plus the trip
   card show whose is whose. Every relocation keeps files, ledger, marks, cut clips,
   and cloud in step, and never claims a cloud safety it can't prove (an offline move
-  drops the destination to "sharing unknown"). Engine in `organize.rs` / `remove.rs`
-  / `pull.rs`, headlessly tested.
+  drops the destination to "sharing unknown"). **Move all to…** (merge) carries
+  only clips that are on this computer, so it refuses while a trip has clips of
+  yours only in the cloud, as after an archive: bring them back first (Sync →
+  Freed here, still in the cloud). Engine in `organize.rs` / `remove.rs` /
+  `pull.rs`, headlessly tested.
 - [x] **7 — Sync**: replace the one-shot `share=shared` flag with a live, computed
   sync status per trip. A persisted **baseline of *intended* cloud contents** is
   diffed against local files and the live cloud listing to surface exactly what's

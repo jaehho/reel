@@ -235,13 +235,16 @@ fn classify(user: &str, l: &FileSet, b: &FileSet, r: &FileSet, skip: &HashSet<St
     d
 }
 
-/// Rels of this trip's queued moves, to skip while classifying.
+/// Rels of this trip's queued moves, into it or out of it, to skip while
+/// classifying: a clip moved out offline stays in this trip's baseline and cloud
+/// until the move replays, and read as freed here, still in the cloud.
 fn pending_move_rels(pending: &Pending, trip: &str) -> HashSet<String> {
     pending
         .rows
         .iter()
         .filter_map(|(_, o)| match o {
             PendingOp::Move { to, .. } if to == trip => o.dest_rel().map(str::to_string),
+            PendingOp::Move { from, rel, .. } if from == trip => Some(rel.clone()),
             _ => None,
         })
         .collect()
@@ -399,6 +402,31 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
     Ok(ts)
 }
 
+/// Drop a trip's baseline and cached listing once its folder is gone, each under
+/// the lock its writers take, so no write that checked the trip was there lands
+/// after (`update_baseline`).
+pub(crate) fn forget_trip(cfg: &Config, trip: &str) {
+    {
+        let _state = state_guard();
+        let _ = std::fs::remove_file(cfg.base_path(trip));
+    }
+    let cache = cfg.cloud_cache_path(trip);
+    let _listing = crate::store::listing_guard(&[&cache]);
+    let _ = std::fs::remove_file(cache);
+}
+
+/// Move a trip's baseline and cached listing to its new name once its folder has
+/// moved, under the same locks as [`forget_trip`].
+pub(crate) fn rename_trip_records(cfg: &Config, old: &str, new: &str) {
+    {
+        let _state = state_guard();
+        let _ = std::fs::rename(cfg.base_path(old), cfg.base_path(new));
+    }
+    let (from, to) = (cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
+    let _listing = crate::store::listing_guard(&[&from, &to]);
+    let _ = std::fs::rename(from, to);
+}
+
 /// Edit `trip`'s baseline as [`FileSet::update`] does, unless the trip went while
 /// the op that edits it was in flight. Delete and rename remove or move a trip's
 /// folder first and its baseline after, under this same lock, so the edit either
@@ -474,15 +502,15 @@ fn cloud_only_items(
     ledger: &Ledger,
     archived: bool,
 ) -> Vec<SyncItem> {
+    let skip = pending_move_rels(pending, trip);
     if c.checked.is_some() && !is_migrating(pending, trip) {
-        let skip = pending_move_rels(pending, trip);
         return classify(&cfg.user, l, b, &c.files, &skip).cloud_only;
     }
     if !b.files.is_empty() {
         return b
             .files
             .iter()
-            .filter(|(rel, _)| !l.contains(rel))
+            .filter(|(rel, _)| !l.contains(rel) && !skip.contains(*rel))
             .map(|(rel, &size)| item(rel, size, person_of(rel) == cfg.user))
             .collect();
     }
