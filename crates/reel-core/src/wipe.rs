@@ -429,22 +429,15 @@ pub fn plan_reclaim(
     })
 }
 
-/// Copy each of `files`, card paths a plan listed in `recopy`, over its local
-/// copy again, through the same copy, sync and read-back as an import. The bytes
-/// read off the card have to hash to what the import recorded, or that local copy
-/// stays as it is. Streams import-shaped progress through `on`.
-pub fn recopy_from_card(
-    cfg: &Config,
-    files: &[String],
-    mut on: impl FnMut(ImportProgress),
-) -> Result<RecopyResult, String> {
-    let roots = card_roots(cfg);
-    if roots.is_empty() {
-        return Err("no card inserted".into());
-    }
+/// A clip Copy again will copy: its card file, its local copy, its trip folder,
+/// the proof of what the card held, and its size.
+type RecopyJob = (PathBuf, PathBuf, PathBuf, blake3::Hash, u64);
+
+/// What Copy again would copy of `files`, and a line for each it can't.
+fn plan_recopy(cfg: &Config, roots: &[PathBuf], files: &[String]) -> (Vec<RecopyJob>, Vec<String>) {
     let ledger = Ledger::load(&cfg.ledger_path());
     let mut left: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, PathBuf, blake3::Hash, u64)> = Vec::new();
+    let mut jobs: Vec<RecopyJob> = Vec::new();
     for f in files {
         let card = PathBuf::from(f);
         let row = fileid_of(&card).ok().and_then(|id| ledger.row_of(&id));
@@ -468,11 +461,35 @@ pub fn recopy_from_card(
             )),
         }
     }
+    (jobs, left)
+}
 
-    let locals: Vec<&PathBuf> = jobs.iter().map(|j| &j.1).collect();
-    let trips = crate::busy::trips_of(cfg, &locals);
+/// Copy each of `files`, card paths a plan listed in `recopy`, over its local
+/// copy again, through the same copy, sync and read-back as an import. The bytes
+/// read off the card have to hash to what the import recorded, or that local copy
+/// stays as it is. Streams import-shaped progress through `on`.
+pub fn recopy_from_card(
+    cfg: &Config,
+    files: &[String],
+    mut on: impl FnMut(ImportProgress),
+) -> Result<RecopyResult, String> {
+    let roots = card_roots(cfg);
+    if roots.is_empty() {
+        return Err("no card inserted".into());
+    }
+    let trips_of_jobs = |jobs: &[RecopyJob]| {
+        let locals: Vec<&PathBuf> = jobs.iter().map(|j| &j.1).collect();
+        crate::busy::trips_of(cfg, &locals)
+    };
+    let trips = trips_of_jobs(&plan_recopy(cfg, &roots, files).0);
     let trips: Vec<&str> = trips.iter().map(String::as_str).collect();
     let _claim = crate::busy::own(cfg, &trips, "Copy again")?;
+    // Planned again under the claim: a Rename or Move that finished just before
+    // it moved these clips out from under the first plan.
+    let (jobs, mut left) = plan_recopy(cfg, &roots, files);
+    if trips_of_jobs(&jobs) != trips {
+        return Err("those clips moved to another trip meanwhile; try Copy again once more".into());
+    }
     let total: u64 = jobs.iter().map(|j| j.4).sum();
     let count = jobs.len();
     let mut copied = 0usize;

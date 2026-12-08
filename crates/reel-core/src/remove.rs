@@ -337,8 +337,8 @@ pub fn delete_trip_preview(cfg: &Config, trip: &str) -> Result<DeletePreview, St
 /// every clip it owned, and — if it was shared — purge *your* contribution from
 /// the cloud (other contributors' cloud footage stays). Refuses a bad/unknown trip.
 pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
-    let dir = deletable_trip(cfg, trip)?;
     let _claim = crate::busy::own(cfg, &[trip], "Delete")?;
+    let dir = deletable_trip(cfg, trip)?;
 
     // Read before the directory and its baseline go.
     let DeletePreview {

@@ -260,6 +260,15 @@ impl PendingOp {
         }
     }
 
+    /// Every trip this op touches in the cloud.
+    pub fn trips(&self) -> Vec<&str> {
+        match self {
+            PendingOp::Move { from, to, .. } => vec![from, to],
+            PendingOp::Rename { old, new } => vec![old, new],
+            PendingOp::Purge { trip } => vec![trip],
+        }
+    }
+
     /// The trip this op is "about" for panel grouping (the destination for a
     /// move, since that's the trip the user is looking at).
     pub fn trip(&self) -> &str {
