@@ -2129,15 +2129,18 @@ body.organizing {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 18px;
+  --org-board-gap: 14px;
+  --org-board-pad: 18px;
+  --org-new-lane-h: 50px;
+  gap: var(--org-board-gap);
+  padding: var(--org-board-pad);
   overflow-y: auto;
   overflow-x: hidden;
   /* keyboard focus uses scrollIntoView; leave room so a focused cell never lands
-     flush under a row header (top) or under the sticky "+ New trip" lane at the
-     bottom (about 46px, plus the board's gap) — its outline and the trip's name
-     stay visible */
-  scroll-padding: 54px 0 72px;
+     flush under a row header (top) or under the sticky "+ New trip" lane, which
+     sticks inside the board's bottom padding (bottom) — its outline and the
+     trip's name stay visible */
+  scroll-padding: 54px 0 calc(var(--org-board-pad) + var(--org-new-lane-h) + var(--org-board-gap));
 }
 .org-lane {
   flex: none;
@@ -2371,6 +2374,7 @@ body.org-dragging .org-cell {
   bottom: 0;
   z-index: 2;
   flex: none;
+  height: var(--org-new-lane-h);
   align-items: center;
   justify-content: center;
   padding: 14px;

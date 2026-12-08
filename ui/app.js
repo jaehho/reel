@@ -36,25 +36,22 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 
 // ---- formatting ----
-// Sizes under 10 MiB keep a decimal, and under 1 MiB count KiB, as fmtRate does:
-// a photo read "0 MiB", and three trips of 1.3 MiB read "1 MiB" each under a
-// "4 MiB" total. Only nothing at all reads 0.
+// Sizes under 10 MiB keep a decimal, and under 1 MiB count KiB: a photo read
+// "0 MiB", and three trips of 1.3 MiB read "1 MiB" each under a "4 MiB" total.
+// Only nothing at all reads 0. The unit is picked from the rounded figure, so a
+// size just under the next unit reads "1.0 MiB", not "1024 KiB".
 function fmtBytes(b) {
-  const gib = b / 1073741824;
-  if (gib >= 1) return `${gib.toFixed(1)} GiB`;
+  const kib = b ? Math.max(1, Math.round(b / 1024)) : 0;
+  if (kib < 1024) return `${kib} KiB`;
   const mib = b / 1048576;
-  if (mib >= 10) return `${mib.toFixed(0)} MiB`;
-  if (mib >= 1) return `${mib.toFixed(1)} MiB`;
-  return `${b ? Math.max(1, Math.round(b / 1024)) : 0} KiB`;
+  if (mib < 9.95) return `${mib.toFixed(1)} MiB`;
+  if (mib < 1023.5) return `${mib.toFixed(0)} MiB`;
+  return `${(b / 1073741824).toFixed(1)} GiB`;
 }
 
 // Transfer rate, precise enough that a slow upload doesn't read as "0 MiB/s".
 function fmtRate(bps) {
-  if (!bps) return "";
-  const mib = bps / 1048576;
-  if (mib >= 10) return `${mib.toFixed(0)} MiB/s`;
-  if (mib >= 1) return `${mib.toFixed(1)} MiB/s`;
-  return `${Math.max(1, Math.round(bps / 1024))} KiB/s`;
+  return bps ? `${fmtBytes(bps)}/s` : "";
 }
 
 // A rough "time left" from seconds: 45s / 12m / 3h 5m.
@@ -82,7 +79,8 @@ function fmtRange(startSec, endSec) {
   const s = new Date(startSec * 1000);
   const e = new Date(endSec * 1000);
   const sameDay = s.toDateString() === e.toDateString();
-  if (sameDay) return `${fmtDay(s)} · ${fmtClock(s)}–${fmtClock(e)}`;
+  const clocks = fmtClock(s) === fmtClock(e) ? fmtClock(s) : `${fmtClock(s)}–${fmtClock(e)}`;
+  if (sameDay) return `${fmtDay(s)} · ${clocks}`;
   return `${fmtDay(s)} → ${fmtDay(e)}`;
 }
 
@@ -685,7 +683,7 @@ function footActions(t, card) {
     back.title = `Bring ${t.name}'s footage back from the cloud`;
     back.onclick = () => openSync(t, "restoreCloud");
     actions.append(back);
-    return [el("div", "trip-size tnum", fmtBytes(t.bytes)), actions];
+    return [el("div", "trip-size tnum", t.bytes ? fmtBytes(t.bytes) : ""), actions];
   }
   // Share is the quick path when you have footage that isn't up yet. Hidden while
   // ops are queued (a rename/move must replay first) — Sync handles those.
@@ -755,7 +753,7 @@ function footActions(t, card) {
           : () => toast(`"${t.next}" for ${t.name} is coming in a later build.`);
     actions.append(next);
   }
-  return [el("div", "trip-size tnum", fmtBytes(t.bytes)), actions];
+  return [el("div", "trip-size tnum", t.bytes ? fmtBytes(t.bytes) : ""), actions];
 }
 
 function renderTrips(trips) {
@@ -1318,11 +1316,11 @@ function openImport(sessions) {
     sessions.length > 1
       ? plural(sessions.length, "session")
       : fmtRange(sessions[0].start, sessions[0].end);
-  impMeta.textContent = `${span} · ${plural(fresh, "clip")} · ${fmtBytes(bytes)}`;
+  impMeta.textContent = `${span} · ${fresh} new · ${fmtBytes(bytes)}`;
   const alreadyImp = sessions.reduce((a, s) => a + sessionCounts(s).imp, 0);
   impHint.textContent =
     alreadyImp > 0
-      ? `${alreadyImp} already imported — only the new ${plural(fresh, "clip")} copy in.`
+      ? `${alreadyImp} already imported — only the ${fresh} new copy in.`
       : sessions.length > 1
         ? "A new name creates one trip for all of them; pick one below to add to it."
         : "A new name creates a trip; pick one below to add to it.";
@@ -4211,7 +4209,7 @@ dangerDlg.addEventListener("click", (e) => {
 function deleteSummary(r) {
   // An archived trip deletes no local clip: its loss is all in the cloud (#52).
   const bits = [r.deleted || !r.inCloud ? `Deleted ${plural(r.deleted, "clip")}` : "Deleted the trip"];
-  if (r.bytes >= 1048576) bits[0] += ` · ${fmtBytes(r.bytes)}`;
+  if (r.bytes) bits[0] += ` · ${fmtBytes(r.bytes)}`;
   if (r.inCloud) bits.push(`${plural(r.inCloud, "clip")} from the cloud`);
   if (r.keptCloud) bits.push(`${r.keptCloud} kept in the cloud`);
   if (!r.cloudOk) bits.push("cloud cleanup owed — retry online");
@@ -4326,7 +4324,7 @@ async function mergeTripInto(t) {
 // (#52). `typed` is the name to type when the cloud copy is the only one.
 function deleteTripPlan(name, p) {
   const here = p.masters > 0 ? `${plural(p.masters, "clip")}, its cut, and marks` : "no raw clips here, only its cut and marks";
-  const size = p.bytes >= 1048576 ? ` (${fmtBytes(p.bytes)})` : "";
+  const size = p.bytes ? ` (${fmtBytes(p.bytes)})` : "";
   const lines = [`Permanently delete <strong>${esc(name)}</strong> from this computer: ${here}${size}.`];
   if (p.cloudClips > 0) {
     lines.push(`Also erased from the cloud: your ${plural(p.cloudClips, "clip")} (${fmtBytes(p.cloudBytes)}).`);
@@ -4610,7 +4608,7 @@ function mkLane(lane, li) {
     if (t.bytes) bits.push(fmtBytes(t.bytes));
     const span = t.from && t.to && t.from !== t.to ? `${t.from} → ${t.to}` : t.from || t.to || "";
     if (span) bits.push(span);
-    id.append(el("div", "org-lane-facts tnum", bits.join(" · ")));
+    if (bits.length) id.append(el("div", "org-lane-facts tnum", bits.join(" · ")));
   }
   // clicking the header (not the ⋯) grabs / releases the whole lane
   id.onclick = () => selectLane(li);
@@ -4627,7 +4625,7 @@ function mkLane(lane, li) {
   const clips = el("div", "org-lane-clips");
   // An archived trip's lane has nothing here to drag, but its footage isn't
   // gone: say where it is, as its card does.
-  const none = t?.state === "archived" ? `archived · ${t.sync.cloudOnly} in cloud` : "empty";
+  const none = t?.state === "archived" ? `archived · ${t.sync?.cloudOnly ?? 0} in cloud` : "empty";
   if (!lane.clips.length) clips.append(el("div", "org-lane-empty", none));
   else {
     let prevDay = null;
