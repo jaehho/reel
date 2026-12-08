@@ -22,7 +22,7 @@ use crate::config::Config;
 use crate::durable::hash_file_counting;
 use crate::import::{copy_clip, Publish};
 use crate::ledger::{Ledger, LedgerRow};
-use crate::media::{fileid_of, is_photo, masters_under, proxy_path};
+use crate::media::{fileid_of, is_photo, masters_under};
 use crate::model::{
     ImportProgress, ReclaimPlan, ReclaimResult, RecopyResult, WipePhase, WipeProgress,
 };
@@ -519,7 +519,7 @@ pub fn recopy_from_card(
             Ok(_) => {
                 // Made from the copy just mended, and the mend keeps the clip's
                 // time, so only removing it gets a new one made (#79).
-                crate::media::remove_proxy(&proxy_path(local, trip));
+                crate::media::remove_proxy(local, trip);
                 copied += 1;
                 bytes += size;
             }

@@ -19,7 +19,7 @@
 use crate::cards::card_roots;
 use crate::config::Config;
 use crate::ledger::{Ledger, Tombstones};
-use crate::media::{fileid_of, masters_in, masters_under, native_proxy_of, proxy_path, under};
+use crate::media::{fileid_of, masters_in, masters_under, native_proxy_of, under};
 use crate::model::{DeletePreview, DeleteResult, ReclaimResult};
 use crate::rclone;
 use crate::review::update_marks;
@@ -170,7 +170,7 @@ pub fn delete_clips(cfg: &Config, masters: &[String]) -> Result<DeleteResult, St
         bytes += d.bytes;
         remove_sidecars(&d.path);
         let trip_dir = cfg.lib.join(&d.trip);
-        crate::media::remove_proxy(&proxy_path(&d.path, &trip_dir));
+        crate::media::remove_proxy(&d.path, &trip_dir);
 
         // cloud: your own footage is erased there too; a friend's is left alone, and
         // a stray has no cloud path to touch.

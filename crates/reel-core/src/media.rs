@@ -3,10 +3,12 @@
 use crate::model::ClipHealth;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
 /// Camera bucket. Masters, proxies and thumbs of one camera share a bucket so a
@@ -99,10 +101,10 @@ pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
 /// when no other video in the folder has that name.
 pub fn adopt_legacy_proxy(master: &Path, trip: &Path) {
     let to = proxy_path(master, trip);
-    let from = trip
-        .join(".proxies")
-        .join(format!("{}.mp4", rel_stem(master, trip)));
-    if is_photo(master) || to.exists() || !proxy_is_current(&from, master) {
+    let Some(from) = legacy_proxy_path(master, trip) else {
+        return;
+    };
+    if to.exists() || !proxy_is_current(&from, master) {
         return;
     }
     let shares_its_name = || {
@@ -165,10 +167,51 @@ pub fn proxy_is_current(proxy: &Path, master: &Path) -> bool {
             (Some(p), Some(m)) if p >= m || m > std::time::SystemTime::now())
 }
 
-/// Remove a cached proxy and the stamp beside it.
-pub(crate) fn remove_proxy(proxy: &Path) {
-    let _ = fs::remove_file(proxy);
-    let _ = fs::remove_file(proxy_source_path(proxy));
+/// Where a video master's proxy was cached before its name kept the master's
+/// extension (#93).
+fn legacy_proxy_path(master: &Path, trip: &Path) -> Option<PathBuf> {
+    let name = format!("{}.mp4", rel_stem(master, trip));
+    is_video(master).then(|| trip.join(".proxies").join(name))
+}
+
+/// How many times each proxy was removed while reel runs (#94).
+static PROXY_REMOVALS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+fn proxy_removals() -> MutexGuard<'static, BTreeMap<PathBuf, u64>> {
+    PROXY_REMOVALS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many times the proxy at `proxy` was removed so far: a build reads it as
+/// it begins.
+pub(crate) fn times_removed(proxy: &Path) -> u64 {
+    proxy_removals().get(proxy).copied().unwrap_or(0)
+}
+
+/// Remove `master`'s cached proxy in `trip` and the stamp beside it, under its
+/// name before #93 too, and count the removal, so that a build begun before it
+/// isn't published (#94).
+pub(crate) fn remove_proxy(master: &Path, trip: &Path) {
+    let mut removals = proxy_removals();
+    for proxy in std::iter::once(proxy_path(master, trip)).chain(legacy_proxy_path(master, trip)) {
+        let _ = fs::remove_file(&proxy);
+        let _ = fs::remove_file(proxy_source_path(&proxy));
+        *removals.entry(proxy).or_default() += 1;
+    }
+}
+
+/// Run `put`, which puts a finished proxy and its stamp at `proxy`, unless the
+/// proxy was removed since its build began, when it had been removed `began`
+/// times: the build may have read a file Copy again has since replaced keeping
+/// its size and time, or one since deleted (#94). Two builds of one proxy each
+/// put theirs under this lock, so one's stamp never lands on the other's proxy.
+pub(crate) fn put_proxy_unless_removed<T>(
+    proxy: &Path,
+    began: u64,
+    put: impl FnOnce() -> T,
+) -> Option<T> {
+    let removals = proxy_removals();
+    let unremoved = removals.get(proxy).copied().unwrap_or(0) == began;
+    unremoved.then(put)
 }
 
 /// The byte size a content id (`fileid_of`'s `<size>-<sha1>`) was made from.
