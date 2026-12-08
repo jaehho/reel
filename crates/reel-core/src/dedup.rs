@@ -20,7 +20,7 @@
 use crate::config::Config;
 use crate::ledger::Ledger;
 use crate::media::{
-    captured_at, fileid_of, has_ext, is_photo, masters_in, proxy_path, rel_stem, under, CAPTURE_EXT,
+    captured_at, fileid_of, has_ext, is_photo, masters_in, rel_stem, under, CAPTURE_EXT,
 };
 use crate::model::{
     DupCopy, DupGroup, DupLoc, DupProgress, DupReport, DupResolution, DupResolveResult,
@@ -373,7 +373,7 @@ pub fn resolve(
                 removed_any = true;
                 crate::remove::remove_sidecars(&lp);
                 let stem = rel_stem(&lp, &cfg.lib.join(&rm.trip));
-                crate::media::remove_proxy(&proxy_path(&lp, &cfg.lib.join(&rm.trip)));
+                crate::media::remove_proxy(&lp, &cfg.lib.join(&rm.trip));
                 // The pruned master's finished cuts live in its trip's clips/;
                 // hand them to the survivor's trip rather than strand them.
                 if keep_local_ok && rm.trip != r.keep.trip {

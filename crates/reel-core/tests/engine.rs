@@ -3116,7 +3116,7 @@ fn playlist_plays_a_cached_proxy_when_present() {
     );
     // rel_stem(<trip>/jaeho/iphone/IMG_3000.MOV) == "jaeho__iphone__IMG_3000"
     touch(
-        &trip.join(".proxies/jaeho__iphone__IMG_3000.mp4"),
+        &trip.join(".proxies/jaeho__iphone__IMG_3000.MOV.mp4"),
         0x44,
         9000,
         1_700_000_000,
@@ -3127,7 +3127,7 @@ fn playlist_plays_a_cached_proxy_when_present() {
     assert_eq!(pl.clips.len(), 1, ".proxies content is not itself a clip");
     assert!(pl.clips[0]
         .play
-        .ends_with(".proxies/jaeho__iphone__IMG_3000.mp4"));
+        .ends_with(".proxies/jaeho__iphone__IMG_3000.MOV.mp4"));
     assert!(pl.clips[0].proxied, "a cached clean proxy loads directly");
     assert!(!pl.clips[0].has_proxy);
 }
@@ -3328,7 +3328,7 @@ fn ensure_proxy_remuxes_a_native_proxy() {
     let c = cfg(&lib, &d.path().join("state"), None);
     let master = cam.join("DJI_0001.MP4");
     let out = reel_core::ensure_proxy(&c, "trip", &master).expect("build proxy");
-    assert!(out.ends_with(".proxies/jaeho__dji__DJI_0001.mp4"));
+    assert!(out.ends_with(".proxies/jaeho__dji__DJI_0001.MP4.mp4"));
     assert!(out.is_file());
     assert!(
         fs::metadata(&out).unwrap().len() > 1000,
@@ -4236,7 +4236,7 @@ fn move_carries_proxy_and_cut_clips() {
     touch(&master, 1, 2_000_000, 1_700_000_000);
     // rel_stem(<a>/jaeho/dji/DJI_0001.MP4) == "jaeho__dji__DJI_0001"
     touch(
-        &a.join(".proxies/jaeho__dji__DJI_0001.mp4"),
+        &a.join(".proxies/jaeho__dji__DJI_0001.MP4.mp4"),
         2,
         9000,
         1_700_000_000,
@@ -4259,7 +4259,9 @@ fn move_carries_proxy_and_cut_clips() {
     let r = reel_core::move_clips(&c, &[master.display().to_string()], "b").unwrap();
     assert_eq!(r.moved, 1);
     assert_eq!(r.clips, 1, "only this master's cut clip follows it");
-    assert!(lib.join("b/.proxies/jaeho__dji__DJI_0001.mp4").is_file());
+    assert!(lib
+        .join("b/.proxies/jaeho__dji__DJI_0001.MP4.mp4")
+        .is_file());
     assert!(lib
         .join("b/clips/jaeho__dji__DJI_0001_c01_win.mp4")
         .is_file());
@@ -7862,6 +7864,73 @@ fn a_proxy_made_before_stamps_were_kept_stays_unless_it_is_a_raw_photos() {
     assert!(!proxy_is_current(&proxy_path(&dng, &trip), &dng));
 }
 
+/// Two clips whose names differ only in extension had one proxy between them,
+/// so a look at either made it again from that one (#93). Each now has its own,
+/// and one cached under the shared name goes to the clip its stamp names.
+#[test]
+fn clips_differing_only_in_extension_keep_proxies_of_their_own() {
+    use reel_core::media::{proxy_path, proxy_source_path};
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping shared proxy name test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let trip = make_trip(&lib, "trip");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    let mp4 = trip.join("jaeho/cam/C0001.MP4");
+    let mov = trip.join("jaeho/cam/C0001.MOV");
+    lavfi_video(&mp4, "testsrc=size=160x120:rate=15:duration=1");
+    lavfi_video(&mov, "testsrc2=size=160x120:rate=15:duration=1");
+    let made_from = |m: &Path| {
+        let meta = fs::metadata(m).unwrap();
+        let since = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        format!("{} {}", meta.len(), since.as_nanos())
+    };
+    let legacy = trip.join(".proxies/jaeho__cam__C0001.mp4");
+    touch(&legacy, 7, 100, FIRST);
+    fs::write(proxy_source_path(&legacy), made_from(&mov)).unwrap();
+
+    let of_mp4 = reel_core::ensure_proxy(&c, "trip", &mp4).expect("the MP4's");
+    assert_eq!(of_mp4, proxy_path(&mp4, &trip));
+    assert!(legacy.is_file(), "the MP4 leaves the MOV's proxy alone");
+    let of_mov = reel_core::ensure_proxy(&c, "trip", &mov).expect("the MOV's");
+    assert_ne!(of_mov, of_mp4);
+    assert_eq!(
+        fs::read(&of_mov).unwrap(),
+        [7; 100],
+        "taken over, not made again"
+    );
+    assert!(!legacy.exists() && !proxy_source_path(&legacy).exists());
+
+    // One made before stamps were kept goes to no clip that shares its name…
+    set_mtime(&mp4, UNIX_EPOCH + Duration::from_secs(FIRST as u64));
+    let twin = trip.join(".proxies/jaeho__cam__C0001.mp4");
+    touch(&twin, 9, 100, FIRST + 60);
+    fs::remove_file(&of_mp4).unwrap();
+    let remade = reel_core::ensure_proxy(&c, "trip", &mp4).expect("the MP4's, again");
+    assert_ne!(
+        fs::read(&remade).unwrap(),
+        [9; 100],
+        "made again, not taken"
+    );
+    assert!(twin.is_file());
+
+    // …and to the only clip of its name.
+    let lone = trip.join("jaeho/cam/C0002.MP4");
+    lavfi_video(&lone, "testsrc=size=160x120:rate=15:duration=1");
+    set_mtime(&lone, UNIX_EPOCH + Duration::from_secs(FIRST as u64));
+    let unstamped = trip.join(".proxies/jaeho__cam__C0002.mp4");
+    touch(&unstamped, 8, 100, FIRST + 60);
+    let left = proxy_source_path(&proxy_path(&lone, &trip));
+    fs::write(&left, "100 0").unwrap(); // a stamp left with no proxy
+    let of_lone = reel_core::ensure_proxy(&c, "trip", &lone).expect("the lone clip's");
+    assert_eq!(fs::read(&of_lone).unwrap(), [8; 100], "taken over too");
+    assert!(!left.exists(), "without the stamp left there");
+    let clips = reel_core::review_playlist(&c, "trip").unwrap().clips;
+    assert!(clips.iter().all(|c| c.proxied), "each plays its own");
+}
+
 /// A photo's JPEG proxy moves with it and goes when it is deleted, and never takes
 /// the name of a Live Photo's video proxy beside it: delete and Move knew only
 /// video proxies, so a deleted HEIC removed its MOV's proxy and left its own.
@@ -7950,7 +8019,7 @@ fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
 
     // A proxy Review built is no clip to keep a poster of.
     touch(
-        &c.lib.join("bali/.proxies/mina__dji__DJI_0009.mp4"),
+        &c.lib.join("bali/.proxies/mina__dji__DJI_0009.MP4.mp4"),
         0xC0,
         1000,
         FIRST,

@@ -94,9 +94,14 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   changes, as after an edit saved over the master or a file copied over it with
   an older time kept (`cp -p`, `rsync -a`); a clip's poster, in Review, on its
   trip's card and as kept by Archive, likewise stops using its ledger id once
-  the file's size differs from the one that id was made from. **Copy again** drops the proxy made from the copy it mends. A DNG proxy
+  the file's size differs from the one that id was made from. **Copy again** drops the proxy made from the copy it mends, and a proxy whose build began before Copy again or a delete removed it is thrown away rather than saved. A DNG proxy
   made before reel recorded these is made again once, since it was ffmpeg's dark
   rendering; other proxies from then stay while no older than their masters.
+  A proxy is named by its master's path in the trip, extension included, so
+  `C0001.MP4` and `C0001.MOV` in one folder have one each; one cached under the
+  older name without the extension goes to the clip it was made from, by its
+  record, or, made before records were kept, to the only video of that name in
+  its folder.
   A DNG preview stored already turned, with no orientation of its own, is
   unchecked and could show turned twice.
 - [x] **2 — Cut**: marked ranges → `clips/`, lossless (one ffmpeg stream-copy per

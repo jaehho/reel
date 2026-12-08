@@ -265,6 +265,7 @@ fn move_sidecars(master_src: &Path, master_dst: &Path, lib: &Path) {
 /// source trip to the one it has in the destination (the same unless the move
 /// gave it a numbered name).
 fn move_cached_proxy(p: &Plan, dst_dir: &Path) {
+    crate::media::adopt_legacy_proxy(&p.master_src, &p.src_dir);
     let from = proxy_path(&p.master_src, &p.src_dir);
     if from.is_file() {
         let to = proxy_path(&p.master_dst, dst_dir);

@@ -56,7 +56,9 @@ pub fn ensure_proxy(cfg: &Config, trip: &str, master: &Path) -> Result<PathBuf, 
     if shown_as_is(master) {
         return Ok(master.to_path_buf());
     }
-    build(master, &proxy_path(master, &cfg.lib.join(trip)))
+    let dir = cfg.lib.join(trip);
+    crate::media::adopt_legacy_proxy(master, &dir);
+    build(master, &proxy_path(master, &dir))
 }
 
 /// A card-preview proxy for a clip still on the card, cached by content id under
@@ -75,20 +77,35 @@ pub fn ensure_card_proxy(cfg: &Config, master: &Path) -> Result<PathBuf, String>
     build(master, &out)
 }
 
+/// How many times a proxy is built before giving up while it keeps being
+/// removed during its build.
+const BUILD_TRIES: usize = 2;
+
+/// `master`'s proxy at `out`, built again if it was removed while being built.
 fn build(master: &Path, out: &Path) -> Result<PathBuf, String> {
-    if is_photo(master) {
-        build_photo_proxy(master, out)
-    } else {
-        build_proxy(master, out)
+    for _ in 0..BUILD_TRIES {
+        let began = crate::media::times_removed(out);
+        let built = if is_photo(master) {
+            build_photo_proxy(master, out, began)?
+        } else {
+            build_proxy(master, out, began)?
+        };
+        if let Some(proxy) = built {
+            return Ok(proxy);
+        }
     }
+    Err(format!(
+        "{} changed while its preview was being made; open it again",
+        master.display()
+    ))
 }
 
 /// A JPEG of `master`, a photo the webview can't decode, at `out`, or `out` if
 /// already cached: a raw photo's own preview where it carries one, else what
 /// ffmpeg makes of it. ffmpeg reads HEIC whole even as a phone's grid of tiles.
-fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
+fn build_photo_proxy(master: &Path, out: &Path, began: u64) -> Result<Option<PathBuf>, String> {
     if proxy_is_current(out, master) {
-        return Ok(out.to_path_buf());
+        return Ok(Some(out.to_path_buf()));
     }
     let source = master_stamp(master);
     let parent = out.parent().ok_or("no proxy dir")?;
@@ -114,7 +131,7 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         render()
     };
     if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
-        return publish(&tmp, out, source);
+        return publish(&tmp, out, source, began);
     }
     let _ = std::fs::remove_file(&tmp);
     Err(format!("ffmpeg couldn't read {}", master.display()))
@@ -194,33 +211,51 @@ fn raw_preview_is_enough(master: &Path) -> bool {
 /// Give a built proxy its name once it is on disk, so a power cut can't leave an
 /// empty file there that every later call takes for a built one, and record
 /// beside it `source`, the stamp its master had when the build began, so a
-/// master changed meanwhile reads as changed.
-fn publish(tmp: &Path, out: &Path, source: Option<String>) -> Result<PathBuf, String> {
+/// master changed meanwhile reads as changed. `None`, and nothing published,
+/// when the proxy was removed since the build began, when it had been removed
+/// `began` times.
+fn publish(
+    tmp: &Path,
+    out: &Path,
+    source: Option<String>,
+    began: u64,
+) -> Result<Option<PathBuf>, String> {
     let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
     let f = std::fs::File::open(tmp).map_err(save)?;
     crate::durable::sync_file(&f, tmp).map_err(save)?;
-    std::fs::rename(tmp, out).map_err(save)?;
-    let stamp = proxy_source_path(out);
-    match source {
-        Some(source) => std::fs::write(&stamp, source).map_err(save)?,
-        None => {
-            let _ = std::fs::remove_file(&stamp);
+    let put = || {
+        std::fs::rename(tmp, out).map_err(save)?;
+        let stamp = proxy_source_path(out);
+        match source {
+            Some(source) => std::fs::write(&stamp, source).map_err(save),
+            None => {
+                let _ = std::fs::remove_file(&stamp);
+                Ok(())
+            }
         }
-    }
+    };
+    let Some(put) = crate::media::put_proxy_unless_removed(out, began, put) else {
+        let _ = std::fs::remove_file(tmp);
+        return Ok(None);
+    };
+    put?;
     if let Some(dir) = out.parent() {
         let _ = crate::durable::sync_dir(dir);
     }
-    Ok(out.to_path_buf())
+    Ok(Some(out.to_path_buf()))
 }
 
 /// Build a clean, single-stream, webview-playable, all-intra proxy for `master` at
 /// `out`, or return it if already cached. Prefers a native `.LRF`/`.LRV` as the
 /// source over the master: it's already proxy-sized, and decoding 720p H.264 is a
 /// fraction of the cost of decoding 4K HEVC.
-fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
+fn build_proxy(master: &Path, out: &Path, began: u64) -> Result<Option<PathBuf>, String> {
     if proxy_is_current(out, master) {
-        return Ok(out.to_path_buf());
+        return Ok(Some(out.to_path_buf()));
     }
+    // Only the master is recorded, not the camera's proxy a build reads instead:
+    // reel never replaces that alone (import takes masters only, and Move takes
+    // it along), and one older than its master isn't read (`shot_with`).
     let stamp = master_stamp(master);
 
     // Prefer a native proxy as the source: it's small and already 720p H.264, so
@@ -297,7 +332,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("ffmpeg won't start: {e} (is it installed?)"))?;
 
     if output.status.success() && tmp.is_file() {
-        publish(&tmp, out, stamp)
+        publish(&tmp, out, stamp, began)
     } else {
         let _ = std::fs::remove_file(&tmp);
         // Surface ffmpeg's own reason (last stderr line) so a failure is diagnosable.
@@ -306,5 +341,41 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
             Some(line) if !line.is_empty() => Err(format!("ffmpeg: {line}")),
             _ => Err("ffmpeg couldn't build a proxy for this clip".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{remove_proxy, times_removed};
+
+    /// A build that read a clip Copy again then mended, keeping its size and
+    /// time, or one since deleted, publishes nothing: its stamp would match (#94).
+    #[test]
+    fn a_build_begun_before_its_proxy_was_removed_publishes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let master = d.path().join("jaeho/dji/DJI_0001.MP4");
+        let out = proxy_path(&master, d.path());
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let built = |name: &str| {
+            let tmp = out.with_file_name(name);
+            std::fs::write(&tmp, name).unwrap();
+            tmp
+        };
+
+        let began = times_removed(&out);
+        remove_proxy(&master, d.path());
+        let stale = built("stale");
+        assert_eq!(publish(&stale, &out, Some("1 2".into()), began), Ok(None));
+        assert!(!stale.exists() && !out.exists() && !proxy_source_path(&out).exists());
+
+        let fresh = built("fresh");
+        let began = times_removed(&out);
+        assert_eq!(
+            publish(&fresh, &out, Some("1 2".into()), began),
+            Ok(Some(out.clone()))
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"fresh");
+        assert_eq!(std::fs::read(proxy_source_path(&out)).unwrap(), b"1 2");
     }
 }
