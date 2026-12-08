@@ -519,7 +519,7 @@ pub fn recopy_from_card(
             Ok(_) => {
                 // Made from the copy just mended, and the mend keeps the clip's
                 // time, so only removing it gets a new one made (#79).
-                let _ = fs::remove_file(proxy_path(local, trip));
+                crate::media::remove_proxy(&proxy_path(local, trip));
                 copied += 1;
                 bytes += size;
             }

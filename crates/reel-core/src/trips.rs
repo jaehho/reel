@@ -253,8 +253,8 @@ fn cover_fileid(trip_dir: &Path, master: &Path, ledger: &Ledger) -> Option<Strin
             [person, base] => ledger.id_at(trip, person, "", base),
             _ => None,
         };
-        if let Some(id) = hit {
-            return Some(id.to_string());
+        if let Some(id) = hit.and_then(|id| crate::media::ledger_id_if_current(id, master)) {
+            return Some(id);
         }
     }
     Some(crate::media::quick_fileid(master))

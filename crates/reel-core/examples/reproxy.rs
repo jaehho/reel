@@ -104,6 +104,7 @@ fn main() {
         // Cached under a name no master claims: the master was renamed, moved, or
         // removed since. Nothing can rebuild these, and they'd sit there forever.
         for name in cached.difference(&hit) {
+            let _ = std::fs::remove_file(reel_core::media::proxy_source_path(&pdir.join(name)));
             match std::fs::remove_file(pdir.join(name)) {
                 Ok(()) => {
                     orphans += 1;

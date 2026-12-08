@@ -12,7 +12,7 @@
 
 use crate::config::Config;
 use crate::ledger::Ledger;
-use crate::media::{captured_at, masters_in, quick_fileid};
+use crate::media::{captured_at, ledger_id_if_current, masters_in, quick_fileid};
 use crate::model::{ArchivePhase, ArchivePlan, ArchiveProgress, ArchiveResult};
 use crate::organize::row_rel;
 use crate::rclone;
@@ -231,8 +231,8 @@ fn keep_posters(cfg: &Config, trip: &str, dir: &Path, on: &mut impl FnMut(Archiv
         .flat_map(|d| masters_in(d))
         .filter_map(|m| {
             let rel = rel_of(&m, dir)?;
-            let id = match ids.get(&rel) {
-                Some(id) => id.to_string(),
+            let id = match ids.get(&rel).and_then(|id| ledger_id_if_current(id, &m)) {
+                Some(id) => id,
                 None => {
                     let id = quick_fileid(&m);
                     kept.insert(rel, (id.clone(), captured_at(&m)));

@@ -22,8 +22,8 @@
 
 use crate::config::Config;
 use crate::media::{
-    has_ext, is_photo, native_proxy_of, proxy_ext, proxy_is_current, proxy_path, quick_fileid,
-    shown_as_is, under,
+    has_ext, is_photo, master_stamp, native_proxy_of, proxy_ext, proxy_is_current, proxy_path,
+    proxy_source_path, quick_fileid, shown_as_is, under, RAW_EXT,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,6 +41,10 @@ const FF_BASE: &[&str] = &["-nostdin", "-hide_banner", "-loglevel", "error", "-y
 /// old remux had, because the bitrate saved by dropping to a proxy's resolution
 /// pays for the keyframes.
 const INTRA: &[&str] = &["-g", "1", "-bf", "0"];
+
+/// The long side of a video's review proxy: Review is laid out around it. An
+/// embedded raw preview shorter than this and than its photo is a thumbnail.
+const PROXY_SIDE: u32 = 720;
 
 /// Return a cached, webview-playable proxy for `master` in `trip`, building it if
 /// absent. Prefers remuxing a native proxy (fast) over transcoding the master.
@@ -86,20 +90,31 @@ fn build_photo_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if proxy_is_current(out, master) {
         return Ok(out.to_path_buf());
     }
+    let source = master_stamp(master);
     let parent = out.parent().ok_or("no proxy dir")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("couldn't make proxy dir: {e}"))?;
     crate::store::sweep_stale_partials(parent);
     let tmp = crate::store::temp_sibling_keep_ext(out);
-    let made = (has_ext(master, RAW_EXT) && raw_preview(master, &tmp))
-        || Command::new("ffmpeg")
+    let render = || {
+        Command::new("ffmpeg")
             .args(FF_BASE)
             .arg(master)
             .args(["-frames:v", "1", "-q:v", PHOTO_QUALITY])
             .arg(&tmp)
             .status()
-            .is_ok_and(|s| s.success());
+            .is_ok_and(|s| s.success())
+    };
+    // A raw photo shows its camera's preview, unless that is only a thumbnail:
+    // then ffmpeg's rendering, dark as it is, and the thumbnail when ffmpeg
+    // can't read the raw at all, as with DJI's tiled DNGs.
+    let made = if has_ext(master, RAW_EXT) {
+        let enough = raw_preview_is_enough(master);
+        (enough && raw_preview(master, &tmp)) || render() || (!enough && raw_preview(master, &tmp))
+    } else {
+        render()
+    };
     if made && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) {
-        return publish(&tmp, out);
+        return publish(&tmp, out, source);
     }
     let _ = std::fs::remove_file(&tmp);
     Err(format!("ffmpeg couldn't read {}", master.display()))
@@ -121,10 +136,6 @@ fn shot_with(native: &Path, master: &Path) -> bool {
 /// unset, ffmpeg aims at a bitrate instead, which on a 12 MP photo came to about
 /// 8, blocky at Review's zoom (#80); 3 measured within sight of the source.
 const PHOTO_QUALITY: &str = "3";
-
-/// The raw photo kinds reel takes, whose sensor data ffmpeg either can't read (a
-/// tiled DNG, as DJI's drones write since about 2023) or renders flat and dark.
-const RAW_EXT: &[&str] = &["dng"];
 
 /// Copy the JPEG preview the camera embedded in the raw photo `master` to `out`:
 /// the camera's own rendering, as a raw viewer's fast previews are. LibRaw's
@@ -155,13 +166,47 @@ fn raw_preview(master: &Path, out: &Path) -> bool {
     extracted && std::fs::copy(&preview, out).is_ok()
 }
 
+/// Whether the preview embedded in the raw photo `master` is large enough to show
+/// it: as long as a video's proxy or as the photo itself. LibRaw's
+/// `raw-identify` reads both sizes; when it can't, the preview is tried as before.
+fn raw_preview_is_enough(master: &Path) -> bool {
+    let Ok(out) = Command::new("raw-identify")
+        .arg("-v")
+        .arg(master)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let long_side = |label: &str| {
+        let line = text.lines().find_map(|l| l.trim().strip_prefix(label))?;
+        let (w, h) = line.trim().split_once(" x ")?;
+        Some(w.trim().parse::<u32>().ok()?.max(h.trim().parse().ok()?))
+    };
+    match (long_side("Thumb size:"), long_side("Image size:")) {
+        (Some(preview), Some(photo)) => preview >= PROXY_SIDE.min(photo),
+        _ => true,
+    }
+}
+
 /// Give a built proxy its name once it is on disk, so a power cut can't leave an
-/// empty file there that every later call takes for a built one.
-fn publish(tmp: &Path, out: &Path) -> Result<PathBuf, String> {
+/// empty file there that every later call takes for a built one, and record
+/// beside it `source`, the stamp its master had when the build began, so a
+/// master changed meanwhile reads as changed.
+fn publish(tmp: &Path, out: &Path, source: Option<String>) -> Result<PathBuf, String> {
     let save = |e: std::io::Error| format!("couldn't save proxy: {e}");
     let f = std::fs::File::open(tmp).map_err(save)?;
     crate::durable::sync_file(&f, tmp).map_err(save)?;
     std::fs::rename(tmp, out).map_err(save)?;
+    let stamp = proxy_source_path(out);
+    match source {
+        Some(source) => std::fs::write(&stamp, source).map_err(save)?,
+        None => {
+            let _ = std::fs::remove_file(&stamp);
+        }
+    }
     if let Some(dir) = out.parent() {
         let _ = crate::durable::sync_dir(dir);
     }
@@ -176,6 +221,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if proxy_is_current(out, master) {
         return Ok(out.to_path_buf());
     }
+    let stamp = master_stamp(master);
 
     // Prefer a native proxy as the source: it's small and already 720p H.264, so
     // it decodes cheaply. Else fall back to the master.
@@ -212,7 +258,10 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
     if native.is_none() {
         cmd.args([
             "-vf",
-            "scale=w=720:h=720:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            &format!(
+                "scale=w={PROXY_SIDE}:h={PROXY_SIDE}:force_original_aspect_ratio=decrease:\
+                 force_divisible_by=2"
+            ),
         ]);
     }
     // No `-r` and no `-vsync`: frame count and rate have to come out identical to
@@ -248,7 +297,7 @@ fn build_proxy(master: &Path, out: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("ffmpeg won't start: {e} (is it installed?)"))?;
 
     if output.status.success() && tmp.is_file() {
-        publish(&tmp, out)
+        publish(&tmp, out, stamp)
     } else {
         let _ = std::fs::remove_file(&tmp);
         // Surface ffmpeg's own reason (last stderr line) so a failure is diagnosable.

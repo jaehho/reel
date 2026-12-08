@@ -94,19 +94,70 @@ pub fn proxy_path(master: &Path, trip: &Path) -> PathBuf {
     trip.join(".proxies").join(name)
 }
 
-/// Whether the proxy at `proxy` was made from the file now at `master`, as a build
-/// tool judges it: it is no older than the master. A master replaced at its path
-/// outside reel by a newer file (an edit saved over it, a plain copy) went on
-/// showing its predecessor's proxy (#79). A copy that keeps an older file's time
-/// passes, so reel's own replacements drop the proxy instead. So does a master
-/// whose time is still to come, as a card's local time read as UTC east of
-/// Greenwich gives: no proxy could be newer, and each look would make one again.
+/// The raw photo kinds reel takes, whose sensor data ffmpeg either can't read (a
+/// tiled DNG, as DJI's drones write since about 2023) or renders flat and dark.
+pub(crate) const RAW_EXT: &[&str] = &["dng"];
+
+/// Where the stamp of the master a proxy was made from is kept: beside the proxy.
+pub fn proxy_source_path(proxy: &Path) -> PathBuf {
+    let mut name = proxy.as_os_str().to_owned();
+    name.push(".src");
+    PathBuf::from(name)
+}
+
+/// `master`'s size and modification time to the nanosecond, as recorded beside a
+/// proxy made from it.
+pub(crate) fn master_stamp(master: &Path) -> Option<String> {
+    let m = fs::metadata(master).ok()?;
+    let nanos = match m.modified().ok()?.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    };
+    Some(format!("{} {nanos}", m.len()))
+}
+
+/// Whether the proxy at `proxy` was made from the file now at `master`: the size
+/// and time recorded beside it when it was made are the master's now. Comparing
+/// times alone, a master replaced by a file that kept an older time (`cp -p`,
+/// `rsync -a`, a re-pull) or dated ahead of the clock kept its predecessor's
+/// proxy (#79, #82). A proxy made before stamps were kept passes if it is no
+/// older than its master, except a raw photo's: ffmpeg's dark rendering of one
+/// was cached before the camera's own preview was used (#85).
 pub fn proxy_is_current(proxy: &Path, master: &Path) -> bool {
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    match (modified(proxy), modified(master)) {
-        (Some(p), Some(m)) => p >= m || m > std::time::SystemTime::now(),
-        _ => false,
+    if !proxy.is_file() {
+        return false;
     }
+    match fs::read(proxy_source_path(proxy)) {
+        Ok(recorded) => {
+            let recorded = String::from_utf8_lossy(&recorded);
+            return master_stamp(master).is_some_and(|now| now == recorded.trim());
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return false,
+        Err(_) => {}
+    }
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    !has_ext(master, RAW_EXT)
+        && matches!((modified(proxy), modified(master)),
+            (Some(p), Some(m)) if p >= m || m > std::time::SystemTime::now())
+}
+
+/// Remove a cached proxy and the stamp beside it.
+pub(crate) fn remove_proxy(proxy: &Path) {
+    let _ = fs::remove_file(proxy);
+    let _ = fs::remove_file(proxy_source_path(proxy));
+}
+
+/// The byte size a content id (`fileid_of`'s `<size>-<sha1>`) was made from.
+fn fileid_size(id: &str) -> Option<u64> {
+    id.split_once('-')?.0.parse().ok()
+}
+
+/// The ledger's content id `id` for `master`, to key its poster, while the file
+/// is still the size the id was made from. One replaced outside reel would show
+/// the old clip's poster (#82); a stat-based id then keys a poster of its own.
+pub(crate) fn ledger_id_if_current(id: &str, master: &Path) -> Option<String> {
+    let bytes = fs::metadata(master).ok()?.len();
+    (fileid_size(id) == Some(bytes)).then(|| id.to_string())
 }
 
 /// The extension of `master`'s proxy: a JPEG for a photo, an mp4 for video.
