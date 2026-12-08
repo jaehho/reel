@@ -139,6 +139,8 @@ fn main() {
     // reel's work happens on background threads whose panics nobody ever sees.
     let cfg = reel_core::Config::from_env();
     reel_core::log::init(&cfg);
+    #[cfg(target_os = "linux")]
+    log_ways_out();
     reel_core::log::event(
         reel_core::log::Level::Info,
         "tauri",
@@ -222,14 +224,41 @@ fn main() {
         .expect("error while running reel")
         .run(|_, event| {
             if let tauri::RunEvent::Exit = event {
-                reel_core::log::info("tauri", "reel exiting");
+                log_exit("reel exiting");
             }
         });
 }
 
-/// Log a quit asked for by a signal, then quit as the window's close does, so
-/// a reel found gone says why (#97): a closed window logs only "reel exiting",
-/// and a kill no signal handler sees (SIGKILL, the OOM killer) logs nothing.
+/// Whether reel's way out has been logged: Tauri's own exit ends in `exit()`
+/// too, which [`log_exit_outside_tauri`] would otherwise log again.
+static EXIT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Log reel's way out, once, so a reel found gone says why (#97).
+fn log_exit(msg: &str) {
+    if !EXIT_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        reel_core::log::info("tauri", msg);
+    }
+}
+
+/// Log the end of a reel that a library ended by calling `exit()` outside
+/// Tauri, as GTK does when it loses a Broadway or X display.
+#[cfg(target_os = "linux")]
+extern "C" fn log_exit_outside_tauri() {
+    log_exit("reel exiting: exit() called outside its event loop");
+}
+
+/// Log how reel ends where Tauri doesn't see it (#97): a library's `exit()`,
+/// and GDK's message on losing the Wayland compositor, after which GDK ends the
+/// process with `_exit`, which nothing else sees. A start with no line about
+/// its end was a kill nothing catches (SIGKILL, the OOM killer) or a crash.
+#[cfg(target_os = "linux")]
+fn log_ways_out() {
+    // SAFETY: registers a plain function; it is never unregistered.
+    unsafe { libc::atexit(log_exit_outside_tauri) };
+    log_gdk_messages();
+}
+
+/// Log a quit asked for by a signal, then quit.
 #[cfg(target_os = "linux")]
 fn quit_on_signals(app: &tauri::AppHandle) {
     for (signum, name) in [
@@ -237,11 +266,71 @@ fn quit_on_signals(app: &tauri::AppHandle) {
         (libc::SIGHUP, "SIGHUP"),
         (libc::SIGINT, "SIGINT"),
     ] {
+        // One ignored when reel started (`nohup`) stays ignored, as in a shell.
+        if signal_ignored(signum) {
+            continue;
+        }
         let app = app.clone();
         gtk::glib::unix_signal_add(signum, move || {
             reel_core::log::info("tauri", &format!("reel got {name}; quitting"));
-            app.exit(128 + signum);
-            gtk::glib::ControlFlow::Break
+            app.exit(0);
+            // Removing the source would give the signal back its default, so
+            // a second one during the quit would kill reel without a trace.
+            gtk::glib::ControlFlow::Continue
         });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn signal_ignored(signum: i32) -> bool {
+    // SAFETY: a zeroed sigaction is a valid out-parameter, and a null new
+    // action only reads the current one.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signum, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Copy GDK's messages into reel's log, then write each message as GLib
+/// always does. GLib allows one writer per process, set by the program.
+#[cfg(target_os = "linux")]
+fn log_gdk_messages() {
+    use gtk::glib::{self, LogLevel};
+    glib::log_set_writer_func(|level, fields| {
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find(|f| f.key() == key)
+                .and_then(|f| f.value_str())
+        };
+        let shown = !matches!(level, LogLevel::Info | LogLevel::Debug);
+        if let (true, Some("Gdk"), Some(msg)) = (shown, field("GLIB_DOMAIN"), field("MESSAGE")) {
+            reel_core::log::warn("gdk", msg);
+        }
+        glib::log_writer_default(level, fields)
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    /// GDK's last word before it ends reel with `_exit` on losing the Wayland
+    /// compositor reaches reel's log (#97); other libraries' messages don't.
+    #[test]
+    fn gdks_message_on_losing_the_compositor_is_logged() {
+        let d = tempfile::tempdir().unwrap();
+        reel_core::log::init_at(d.path().to_path_buf());
+        super::log_gdk_messages();
+        gtk::glib::g_message!("Gdk", "Lost connection to Wayland compositor.");
+        gtk::glib::g_warning!(
+            "atspi",
+            "AT-SPI: Error retrieving accessibility bus address"
+        );
+        let log = std::fs::read_to_string(d.path().join("reel.jsonl")).unwrap();
+        assert!(
+            log.contains("Lost connection to Wayland compositor."),
+            "{log}"
+        );
+        assert!(!log.contains("AT-SPI"), "{log}");
     }
 }

@@ -28,7 +28,7 @@ This is how reel runs on the author's machine and what contributors use. The lau
 ```sh
 make run      # launch the app (debug) on your real library and cards — needs only cargo (UI is embedded)
 make dev      # a separate reel to try changes on, its window in a browser
-make test     # headless engine tests
+make test     # headless engine and app tests
 make dump     # print what the engine sees right now (trips + inserted card)
 make logs     # follow the app log
 make errors   # just the warnings and errors from it
@@ -44,7 +44,7 @@ make help     # every target
 
 ### When something goes wrong
 
-reel writes JSONL to `<XDG_STATE_HOME>/reel/log/reel.jsonl` (usually `~/.local/state/reel/log/`) — UI and engine to the same file, in order, so a misbehaving window leaves a trace rather than needing a reproduction. Each line carries the `pid` of the process that wrote it, so two reels running at once can be told apart. It rotates at 2 MiB and keeps one previous generation. reel logs "reel started" and "reel exiting", and before that "reel got SIGTERM" (or SIGHUP, SIGINT) when a signal asked it to quit, so a start with no exit after it means a kill no program can catch (SIGKILL, the OOM killer) or a crash. `make errors` is the fast way in; a bug report is far more useful with those lines attached.
+reel writes JSONL to `<XDG_STATE_HOME>/reel/log/reel.jsonl` (usually `~/.local/state/reel/log/`) — UI and engine to the same file, in order, so a misbehaving window leaves a trace rather than needing a reproduction. Each line carries the `pid` of the process that wrote it, so two reels running at once can be told apart. It rotates at 2 MiB and keeps one previous generation. reel logs "reel started" and how it ended: "reel exiting", after "reel got SIGTERM" (or SIGHUP, SIGINT) when a signal asked it to quit; "exit() called outside its event loop" when a library ended it, as GTK does on losing a Broadway or X display; or GDK's "Lost connection to Wayland compositor.", after which GDK ends reel at once, as when Hyprland restarts or crashes. A start with none of these after it was a kill no program can catch (SIGKILL, the OOM killer) or a crash. `make errors` is the fast way in; a bug report is far more useful with those lines attached.
 
 No npm or tauri-cli needed — the static frontend is embedded at compile time, so
 a plain `cargo build` produces the shipping binary too (the AUR recipe in
