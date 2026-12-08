@@ -355,8 +355,10 @@ pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
         .map(|r| r.id.clone())
         .collect();
 
-    // Remove the local trip wholesale.
+    // Remove the local trip wholesale, and its records with it before anything
+    // below can return early (#84).
     std::fs::remove_dir_all(&dir).map_err(|e| format!("couldn't delete '{trip}': {e}"))?;
+    crate::sync::forget_trip(cfg, trip);
     Ledger::update(&cfg.ledger_path(), |l| l.rows.retain(|r| r.trip != trip))
         .map_err(|e| format!("deleted locally, but couldn't update the ledger: {e}"))?;
     Tombstones::update(&cfg.tombstones_path(), |t| {
@@ -365,18 +367,6 @@ pub fn delete_trip(cfg: &Config, trip: &str) -> Result<DeleteResult, String> {
         }
     })
     .map_err(|e| format!("deleted locally, but couldn't record tombstones: {e}"))?;
-
-    // Baseline + cloud cache for this trip leave with it, each under the lock its
-    // edits take, after the folder (`update_baseline`).
-    {
-        let _state = crate::store::state_guard();
-        let _ = std::fs::remove_file(cfg.base_path(trip));
-    }
-    {
-        let cache = cfg.cloud_cache_path(trip);
-        let _listing = crate::store::listing_guard(&[&cache]);
-        let _ = std::fs::remove_file(cache);
-    }
 
     // Cloud: only your own subtree of this trip, and only if it was up there.
     let mut in_cloud = 0usize;

@@ -747,6 +747,9 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
     let needs_cloud = is_shared(&old_dir);
 
     fs::rename(&old_dir, &new_dir).map_err(|e| format!("couldn't rename '{old}': {e}"))?;
+    // The baseline and cached listing follow the folder before anything below can
+    // return early (#84); their rows are trip-local, so each is a file rename.
+    crate::sync::rename_trip_records(cfg, old, new);
 
     // ledger: every row that named the old trip now names the new one.
     Ledger::update(&cfg.ledger_path(), |l| {
@@ -770,18 +773,6 @@ pub fn rename_trip(cfg: &Config, old: &str, new: &str) -> Result<MoveResult, Str
         }
         n_marks = marks.len();
     });
-
-    // baseline + cloud cache ride along as file renames (rows are trip-local),
-    // each under the lock its edits take, after the folder (`update_baseline`).
-    {
-        let _state = crate::store::state_guard();
-        let _ = fs::rename(cfg.base_path(old), cfg.base_path(new));
-    }
-    {
-        let (from, to) = (cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
-        let _listing = crate::store::listing_guard(&[&from, &to]);
-        let _ = fs::rename(from, to);
-    }
 
     // Any queued op still naming the old trip has to follow the rename, or it
     // replays against a trip that no longer exists — a queued Move *into* this trip
@@ -854,6 +845,20 @@ pub fn merge_trips(cfg: &Config, src: &str, dst: &str) -> Result<MoveResult, Str
     if masters.is_empty() {
         return Err(format!("'{src}' has no footage to merge"));
     }
+    // Move carries only clips that are here; an archived one would stay in the
+    // cloud under the old name, with no trip left to show it or bring it back (#83).
+    let freed = crate::sync::cloud_clips(cfg, src)?
+        .clips
+        .iter()
+        .filter(|c| c.item.mine)
+        .count();
+    if freed > 0 {
+        return Err(format!(
+            "'{src}' has {freed} of your clips only in the cloud, which Move all can't \
+             carry. Bring them back first (Sync → Freed here, still in the cloud), then \
+             Move all again"
+        ));
+    }
 
     let result = move_clips(cfg, &masters, dst)?;
 
@@ -867,8 +872,8 @@ pub fn merge_trips(cfg: &Config, src: &str, dst: &str) -> Result<MoveResult, Str
     // directory if anything irreplaceable is still in it.
     if masters_in(&src_dir).is_empty() {
         carry_orphan_cuts(&src_dir, &cfg.lib.join(dst), src);
-        if !holds_originals(&src_dir) {
-            let _ = fs::remove_dir_all(&src_dir);
+        if !holds_originals(&src_dir) && fs::remove_dir_all(&src_dir).is_ok() {
+            crate::sync::forget_trip(cfg, src);
         }
     }
     crate::log::event(

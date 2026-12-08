@@ -399,6 +399,31 @@ pub fn sync_status(cfg: &Config, trip: &str, refresh: bool) -> Result<TripSync, 
     Ok(ts)
 }
 
+/// Drop a trip's baseline and cached listing once its folder is gone, each under
+/// the lock its writers take, so no write that checked the trip was there lands
+/// after (`update_baseline`).
+pub(crate) fn forget_trip(cfg: &Config, trip: &str) {
+    {
+        let _state = state_guard();
+        let _ = std::fs::remove_file(cfg.base_path(trip));
+    }
+    let cache = cfg.cloud_cache_path(trip);
+    let _listing = crate::store::listing_guard(&[&cache]);
+    let _ = std::fs::remove_file(cache);
+}
+
+/// Move a trip's baseline and cached listing to its new name once its folder has
+/// moved, under the same locks as [`forget_trip`].
+pub(crate) fn rename_trip_records(cfg: &Config, old: &str, new: &str) {
+    {
+        let _state = state_guard();
+        let _ = std::fs::rename(cfg.base_path(old), cfg.base_path(new));
+    }
+    let (from, to) = (cfg.cloud_cache_path(old), cfg.cloud_cache_path(new));
+    let _listing = crate::store::listing_guard(&[&from, &to]);
+    let _ = std::fs::rename(from, to);
+}
+
 /// Edit `trip`'s baseline as [`FileSet::update`] does, unless the trip went while
 /// the op that edits it was in flight. Delete and rename remove or move a trip's
 /// folder first and its baseline after, under this same lock, so the edit either

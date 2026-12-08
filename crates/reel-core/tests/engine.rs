@@ -7723,7 +7723,10 @@ fn an_archived_friends_clip_keeps_its_poster_and_capture_time() {
         "its poster was kept"
     );
     // The record is no footage of the trip's, so it doesn't keep a merge's source
-    // from folding away once the photo still here has moved.
+    // from folding away once your clip, brought back, and the photo still here
+    // have moved (Mina's stays hers in the cloud).
+    reel_core::restore(&c, "bali", &["jaeho/gopro/GX010001.MP4".into()], |_| {})
+        .expect("restore ok");
     make_trip(&c.lib, "java");
     reel_core::merge_trips(&c, "bali", "java").expect("merge ok");
     assert!(!c.lib.join("bali").exists(), "bali folded into java");
@@ -7952,4 +7955,94 @@ fn a_cloud_files_content_id_is_the_one_its_local_copy_has() {
         fileid_of(&path).unwrap(),
         "9437184-210fdd43054cf2e41604e6441f2bd7d92bcf41f3"
     );
+}
+
+/// Move all removed the emptied source trip but left its baseline and cached
+/// listing under a name no trip had, for a trip made later under it to take over
+/// (found by a stress run, #84).
+#[test]
+fn move_all_drops_the_baseline_and_listing_of_the_trip_it_empties() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping Move all records test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::sync_status(&c, "bali", true).expect("listing ok");
+    assert!(c.base_path("bali").is_file() && c.cloud_cache_path("bali").is_file());
+
+    reel_core::merge_trips(&c, "bali", "java").expect("Move all ok");
+    assert!(!c.lib.join("bali").exists());
+    assert!(!c.base_path("bali").exists(), "baseline left behind");
+    assert!(
+        !c.cloud_cache_path("bali").exists(),
+        "cached listing left behind"
+    );
+    assert!(reel_core::sync_status(&c, "java", true).unwrap().in_sync);
+}
+
+/// Move all carried only the clips that were here, and removed the source trip
+/// with its archived clips still in the cloud under the old name, where no trip
+/// showed them or offered to bring them back (#83). It refuses instead.
+#[test]
+fn move_all_refuses_while_your_clips_of_the_trip_are_only_in_the_cloud() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping Move all archived test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let cloud = d.path().join("cloud");
+    let (c, card) = another_computer(d.path(), &cloud);
+    touch(&card, 0xA1, 2_000, FIRST);
+    reel_core::import_window(&c, "bali", FIRST, FIRST, |_| {}).unwrap();
+    reel_core::push_trip(&c, "bali", |_| {}).expect("share ok");
+    reel_core::commit_archive(&c, "bali", |_| {}).expect("archive ok");
+    let later = card.with_file_name("GX010002.MP4");
+    touch(&later, 0xA2, 2_000, FIRST + 60);
+    reel_core::import_window(&c, "bali", FIRST + 60, FIRST + 60, |_| {}).unwrap();
+    let here = c.lib.join("bali/jaeho/gopro/GX010002.MP4");
+    assert!(here.is_file());
+
+    let e = reel_core::merge_trips(&c, "bali", "java").unwrap_err();
+    assert!(e.contains("1 of your clips only in the cloud"), "{e}");
+    assert!(
+        here.is_file() && !c.lib.join("java").exists(),
+        "nothing moved"
+    );
+}
+
+/// Delete and rename returned early when the ledger couldn't be written, before
+/// they dropped or moved the trip's baseline and cached listing, leaving them
+/// under a name no trip had (#84).
+#[test]
+fn a_trips_records_follow_its_folder_even_when_the_ledger_cant_be_written() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("Videos");
+    let c = cfg(&lib, &d.path().join("state"), None);
+    for trip in ["bali", "java"] {
+        touch(
+            &make_trip(&lib, trip).join("jaeho/dji/DJI_0001.MP4"),
+            0x11,
+            1000,
+            FIRST,
+        );
+        for p in [c.base_path(trip), c.cloud_cache_path(trip)] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "").unwrap();
+        }
+    }
+    fs::create_dir_all(c.ledger_path()).unwrap();
+
+    let e = reel_core::rename_trip(&c, "bali", "lombok").unwrap_err();
+    assert!(e.contains("couldn't update the ledger"), "{e}");
+    assert!(c.base_path("lombok").is_file() && c.cloud_cache_path("lombok").is_file());
+    assert!(!c.base_path("bali").exists() && !c.cloud_cache_path("bali").exists());
+
+    let e = reel_core::delete_trip(&c, "java").unwrap_err();
+    assert!(e.contains("couldn't update the ledger"), "{e}");
+    assert!(!c.base_path("java").exists() && !c.cloud_cache_path("java").exists());
 }
