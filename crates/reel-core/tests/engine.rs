@@ -7914,3 +7914,42 @@ fn a_proxy_older_than_its_master_is_made_again() {
         "both play their proxies"
     );
 }
+
+/// Share tells your file from the cloud's by content id, made from a file's first
+/// and last 4 MiB. The cloud's is read in two ranged reads, the second only for a
+/// file past 4 MiB, so the sizes here are an empty file, the head read alone, the
+/// two reads overlapping by all but a byte and by half, and the two apart (#81).
+#[test]
+fn a_cloud_files_content_id_is_the_one_its_local_copy_has() {
+    if !have_rclone() {
+        eprintln!("rclone not found; skipping cloud content id test");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    // Bytes that never repeat at a shift a misplaced read could land on.
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let body: Vec<u8> = (0..PAST_THE_ID_SAMPLES)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    for size in [0, 3 << 20, (4 << 20) + 1, 6 << 20, PAST_THE_ID_SAMPLES] {
+        let path = d.path().join(format!("DJI_{size}.MP4"));
+        fs::write(&path, &body[..size]).unwrap();
+        assert_eq!(
+            reel_core::rclone::fileid_at(&path.display().to_string()),
+            Some(fileid_of(&path).unwrap()),
+            "{size} bytes"
+        );
+    }
+    // The recipe itself: every ledger row records ids made by it, so one changed
+    // by a byte would leave each clip unknown to its own records.
+    let path = d.path().join(format!("DJI_{PAST_THE_ID_SAMPLES}.MP4"));
+    assert_eq!(
+        fileid_of(&path).unwrap(),
+        "9437184-210fdd43054cf2e41604e6441f2bd7d92bcf41f3"
+    );
+}
