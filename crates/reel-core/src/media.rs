@@ -127,8 +127,13 @@ pub fn proxy_is_current(proxy: &Path, master: &Path) -> bool {
     if !proxy.is_file() {
         return false;
     }
-    if let Ok(recorded) = fs::read_to_string(proxy_source_path(proxy)) {
-        return master_stamp(master).is_some_and(|now| now == recorded.trim());
+    match fs::read(proxy_source_path(proxy)) {
+        Ok(recorded) => {
+            let recorded = String::from_utf8_lossy(&recorded);
+            return master_stamp(master).is_some_and(|now| now == recorded.trim());
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return false,
+        Err(_) => {}
     }
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
     !has_ext(master, RAW_EXT)
@@ -143,8 +148,16 @@ pub(crate) fn remove_proxy(proxy: &Path) {
 }
 
 /// The byte size a content id (`fileid_of`'s `<size>-<sha1>`) was made from.
-pub(crate) fn fileid_size(id: &str) -> Option<u64> {
+fn fileid_size(id: &str) -> Option<u64> {
     id.split_once('-')?.0.parse().ok()
+}
+
+/// The ledger's content id `id` for `master`, to key its poster, while the file
+/// is still the size the id was made from. One replaced outside reel would show
+/// the old clip's poster (#82); a stat-based id then keys a poster of its own.
+pub(crate) fn ledger_id_if_current(id: &str, master: &Path) -> Option<String> {
+    let bytes = fs::metadata(master).ok()?.len();
+    (fileid_size(id) == Some(bytes)).then(|| id.to_string())
 }
 
 /// The extension of `master`'s proxy: a JPEG for a photo, an mp4 for video.

@@ -486,7 +486,7 @@ fn a_trips_cover_id_comes_from_the_ledger_not_a_rehash() {
     );
     Ledger::update(&c.ledger_path(), |l| {
         l.upsert(LedgerRow {
-            id: "sentinel-from-ledger".into(),
+            id: "4096-sentinel-from-ledger".into(),
             trip: "bali".into(),
             person: "jaeho".into(),
             camera: "dji".into(),
@@ -510,7 +510,7 @@ fn a_trips_cover_id_comes_from_the_ledger_not_a_rehash() {
         let t = trips.iter().find(|t| t.name == name).unwrap();
         t.cover.as_ref().unwrap().fileid.clone()
     };
-    assert_eq!(cover("bali"), "sentinel-from-ledger");
+    assert_eq!(cover("bali"), "4096-sentinel-from-ledger");
     assert_eq!(cover("hanoi"), quick_fileid(&loose));
 }
 
@@ -7655,8 +7655,32 @@ fn a_master_replaced_by_an_older_dated_file_drops_its_proxy_and_poster() {
             .clips
             .remove(0)
     };
+    let cover = || list_trips(&c)[0].cover.as_ref().unwrap().fileid.clone();
     assert!(clip().proxied);
     assert_eq!(clip().fileid, id, "the ledger's id keys its poster");
+    assert_eq!(cover(), id, "and the trip card's");
+
+    // Each half of the stamp counts: the time alone, to the nanosecond…
+    let built = fs::metadata(&master).unwrap().modified().unwrap();
+    set_mtime(&master, built + Duration::from_nanos(1));
+    assert!(!clip().proxied, "a time a nanosecond off");
+    set_mtime(&master, built);
+    assert!(clip().proxied);
+    // …and the size alone.
+    let len = fs::metadata(&master).unwrap().len();
+    let resize = |to: u64| {
+        File::options()
+            .write(true)
+            .open(&master)
+            .unwrap()
+            .set_len(to)
+            .unwrap();
+        set_mtime(&master, built);
+    };
+    resize(len + 1);
+    assert!(!clip().proxied, "a size a byte off");
+    resize(len);
+    assert!(clip().proxied);
 
     // Another clip copied over it with its older time kept.
     let other = d.path().join("other.MP4");
@@ -7669,6 +7693,7 @@ fn a_master_replaced_by_an_older_dated_file_drops_its_proxy_and_poster() {
     );
     assert!(!clip().proxied, "the replaced clip's proxy isn't played");
     assert_ne!(clip().fileid, id, "nor is its poster shown");
+    assert_ne!(cover(), id, "on the trip card either");
     reel_core::ensure_proxy(&c, "trip", &master).expect("made again");
     assert!(clip().proxied);
 

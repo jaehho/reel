@@ -92,9 +92,9 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   photo, unless ffmpeg can't read it either. Each proxy records its master's
   size and file time beside it (`<proxy>.src`) and is made again when either
   changes, as after an edit saved over the master or a file copied over it with
-  an older time kept (`cp -p`, `rsync -a`); a clip's poster likewise stops using
-  its ledger id once the file's size differs from the one that id was made
-  from. **Copy again** drops the proxy made from the copy it mends. A DNG proxy
+  an older time kept (`cp -p`, `rsync -a`); a clip's poster, in Review, on its
+  trip's card and as kept by Archive, likewise stops using its ledger id once
+  the file's size differs from the one that id was made from. **Copy again** drops the proxy made from the copy it mends. A DNG proxy
   made before reel recorded these is made again once, since it was ffmpeg's dark
   rendering; other proxies from then stay while no older than their masters.
   A DNG preview stored already turned, with no orientation of its own, is
