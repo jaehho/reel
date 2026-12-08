@@ -63,7 +63,7 @@ A Cargo workspace (same shape as `hypr-tools`):
 
 The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
 `REEL_USER`, `REEL_SESSION_GAP`, `DJI_SD`/`GOPRO_SD`); see
-`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. While it holds none of the trips this computer shared or synced there (a folder that isn't there holds none), Sync and Share write nothing to the cloud and say so, and Rename and Move leave their cloud moves queued, so that nothing writes under the wrong folder; before anything was shared any folder will do, and the first Share makes it.
+`crates/reel-core/src/config.rs`. `REEL_REMOTE` (default `nextcloud:Reels`) is the cloud folder that holds every trip. While it holds none of the trips this computer shared or synced there (a folder that isn't there holds none; while trips this computer synced list footage of yours, one of them must be there with a file in your folder, asked of up to three; a trip a queued rename or delete still has to reach isn't asked), Sync and Share write nothing to the cloud and say so, and Rename and Move leave their cloud moves queued, so that nothing writes under the wrong folder; before anything was shared any folder will do, and the first Share makes it.
 
 ## Roadmap
 
@@ -159,8 +159,10 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   is working on that trip and says which; try again once it finishes. A quick
   cloud call (a move, a delete, a listing) gives up within about a minute when the
   server stops answering (15 s to connect, 30 s without data, two tries; rclone's
-  own defaults allow about 50 minutes), and inside Sync or Share **Stop**
-  ends one at once. A queued op whose change is already in the cloud, as when a
+  own defaults allow about 50 minutes), and the Sync dialog's **Stop** ends one
+  at once. Stop ends only the Sync sweep or plan running when it is pressed: a
+  Share, Cut, Archive or card reclaim running beside it, or begun later, runs
+  to its end. A queued op whose change is already in the cloud, as when a
   call was cut off after the server acted, leaves the queue on the next Sync, and
   a replay that gets no answer leaves the rest of the queue for the next one.
   **A trip's cloud folder holding none of your footage though this computer last
@@ -171,7 +173,9 @@ The engine honours the same env knobs as the script (`REEL_LIB`, `REEL_REMOTE`,
   taking all of their footage away from a trip that holds none of yours is
   theirs to do, and reads as removed upstream. If you emptied the
   trip's cloud folder on purpose, empty its baseline
-  (`: > ~/.local/state/reel/synced/<trip>.tsv`) and Sync or Share again. Engine in
+  (`: > ~/.local/state/reel/synced/<trip>.tsv`) and Sync or Share again; the
+  same goes for every trip you emptied when the check of the whole cloud
+  folder refuses. Engine in
   `sync.rs` / `store.rs` / `busy.rs`, headlessly tested.
 - [x] **8 — Per-trip sharing**: share one trip's cloud folder with specific people
   instead of exposing the whole cloud. A per-trip **Sharing panel** (⋯ → Sharing…)

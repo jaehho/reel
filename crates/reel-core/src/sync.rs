@@ -349,14 +349,54 @@ pub(crate) fn require_cloud_root(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
     let root = cfg.remote.trim_end_matches('/');
-    if rclone::dirs(root)?.iter().any(|d| known.contains(d)) {
+    let present: Vec<String> = rclone::dirs(root)?
+        .into_iter()
+        .filter(|d| known.contains(d))
+        .collect();
+    if !present.is_empty() && holds_your_footage(cfg, root, &known, &present)? {
         return Ok(());
     }
     Err(format!(
         "The cloud folder {root} holds none of the trips this computer shared or synced there, \
-         so reel changed nothing. Set REEL_REMOTE to the folder that holds your trips, then \
-         start reel again."
+         or none of your footage in them, so reel changed nothing. Set REEL_REMOTE to the folder \
+         that holds your trips, then start reel again; if you emptied your trips' cloud folders \
+         on purpose, see Sync in reel's README."
     ))
+}
+
+/// How many trips [`holds_your_footage`] asks about before it concludes: enough
+/// that footage removed from one trip by hand doesn't refuse the whole cloud.
+const TRIPS_SAMPLED: usize = 3;
+
+/// Whether your folder in one of `present`, the `known` trips found at `root`,
+/// holds any file (#95): a wrong folder can hold a folder named like one of
+/// your trips, but not your footage in it. Asked of trips whose baselines list
+/// footage of yours, any file, not one the baseline names, since a mend renames
+/// clips in the cloud by hand; none, while known trips list footage of yours,
+/// reads as a wrong folder. A trip a queued op still has to reach may not hold
+/// its footage yet, so it isn't asked. With no known trip listing footage of
+/// yours (all known by a share flag or a queued op), names are taken on trust.
+fn holds_your_footage(
+    cfg: &Config,
+    root: &str,
+    known: &HashSet<String>,
+    present: &[String],
+) -> Result<bool, String> {
+    let pending = Pending::load(&cfg.pending_path());
+    let mine = format!("{}/", cfg.user);
+    let lists_yours = |trip: &&String| {
+        let base = FileSet::load(&cfg.base_path(trip));
+        !is_migrating(&pending, trip) && base.files.keys().any(|rel| rel.starts_with(&mine))
+    };
+    if !known.iter().any(|trip| lists_yours(&trip)) {
+        return Ok(true);
+    }
+    for trip in present.iter().filter(lists_yours).take(TRIPS_SAMPLED) {
+        if !rclone::lsjson(&format!("{root}/{trip}/{}", cfg.user))?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The trips whose folders this computer last saw in the cloud: each with a
@@ -809,7 +849,7 @@ pub(crate) enum TripFolderMove {
 /// timeouts. A landed Move takes its baseline row along, as one made online
 /// does, so its source trip doesn't still expect the clip there.
 fn replay(cfg: &Config, op: &PendingOp) -> Result<bool, String> {
-    let landed = replay_call(cfg, op) || (!crate::cancel::stops_here() && already_landed(cfg, op)?);
+    let landed = replay_call(cfg, op) || (!crate::cancel::stopped() && already_landed(cfg, op)?);
     if landed {
         if let PendingOp::Move { from, to, rel, .. } = op {
             let dest = op.dest_rel().unwrap_or(rel).to_string();
@@ -878,13 +918,24 @@ pub fn reconcile(
     cfg: &Config,
     trip: &str,
     actions: SyncActions,
+    on: impl FnMut(SyncProgress),
+) -> Result<SyncResult, String> {
+    reconcile_trip(cfg, trip, actions, on, false)
+}
+
+/// [`reconcile`], skipping the check of the cloud folder when `root_checked`:
+/// the sweep checks it once for all its trips.
+fn reconcile_trip(
+    cfg: &Config,
+    trip: &str,
+    actions: SyncActions,
     mut on: impl FnMut(SyncProgress),
+    root_checked: bool,
 ) -> Result<SyncResult, String> {
     if !valid_trip(trip) {
         return Err(format!("invalid trip name: {trip:?}"));
     }
     let _claim = crate::busy::share(cfg, &[trip], "Sync")?;
-    let _stoppable = crate::cancel::Stoppable::enter();
     // A trip deleted or renamed after a sweep listed it: a Pull would make it again.
     if !cfg.has_trip(trip) {
         return Err(format!("no such trip: {trip}"));
@@ -897,7 +948,14 @@ pub fn reconcile(
         stopped: true,
         ..Default::default()
     };
-    match rclone::remote_ok(&cfg.remote).and_then(|()| require_cloud_root(cfg)) {
+    let checked = rclone::remote_ok(&cfg.remote).and_then(|()| {
+        if root_checked {
+            Ok(())
+        } else {
+            require_cloud_root(cfg)
+        }
+    });
+    match checked {
         Err(_) if crate::cancel::stopped() => return Ok(stopped_here(0)),
         checked => checked?,
     }
@@ -957,7 +1015,7 @@ pub fn reconcile(
     let mut deleted = 0usize;
 
     if actions.push && !status.to_push.is_empty() {
-        let r = crate::push::push_trip(cfg, trip, |p| {
+        let r = crate::push::push_checked_trip(cfg, trip, |p| {
             on(SyncProgress {
                 phase: SyncPhase::Push,
                 file: p.file,
@@ -1063,8 +1121,7 @@ pub fn reconcile(
 /// trip you deleted offline, whose local dir is gone so no per-trip reconcile would
 /// reach it.
 pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<SyncResult, String> {
-    crate::cancel::reset_stop(); // the sweep is one user action (#56)
-    let _stoppable = crate::cancel::Stoppable::enter();
+    let _job = crate::cancel::Job::start();
     match rclone::remote_ok(&cfg.remote).and_then(|()| require_cloud_root(cfg)) {
         Err(_) if crate::cancel::stopped() => {
             return Ok(SyncResult {
@@ -1145,11 +1202,12 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
         // One trip failing (a bad remote path, say) shouldn't abort the sweep.
         // Each event is stamped with this trip's place in the sweep so the UI can
         // show an overall "trip X of Y" alongside the per-trip line.
-        match reconcile(cfg, name, acts, |mut p| {
+        let progress = |mut p: SyncProgress| {
             p.trip_index = trip_index;
             p.trip_count = trip_count;
             on(p);
-        }) {
+        };
+        match reconcile_trip(cfg, name, acts, progress, true) {
             Ok(r) => {
                 pushed += r.pushed;
                 pulled += r.pulled;
@@ -1190,7 +1248,7 @@ pub fn reconcile_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<S
 /// `Check` progress so the plan dialog can show where it is. The Go button then
 /// runs the sweep, which re-checks and transfers what is still owed.
 pub fn plan_all(cfg: &Config, mut on: impl FnMut(SyncProgress)) -> Result<SyncPlan, String> {
-    let _stoppable = crate::cancel::Stoppable::enter();
+    let _job = crate::cancel::Job::start();
     let mut plan = SyncPlan {
         replay: Pending::load(&cfg.pending_path()).rows.len(),
         ..Default::default()

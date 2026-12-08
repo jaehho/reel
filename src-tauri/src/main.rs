@@ -205,7 +205,6 @@ fn main() {
             commands::sync_all,
             commands::sync_plan,
             commands::job_stop,
-            commands::job_reset,
             commands::dedup_scan,
             commands::dedup_resolve,
             commands::sharing_status,

@@ -33,7 +33,7 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 /// answers, and gives `None`: a move or a delete it cut off may or may not have
 /// happened in the cloud, which the next replay finds out.
 fn quick(args: &[&str]) -> Result<Option<Output>, String> {
-    if crate::cancel::stops_here() {
+    if crate::cancel::stopped() {
         return Ok(None);
     }
     let mut child = Command::new("rclone")
@@ -78,7 +78,7 @@ fn quick(args: &[&str]) -> Result<Option<Output>, String> {
         if let Some(status) = waited? {
             break Some(status);
         }
-        if crate::cancel::stops_here() {
+        if crate::cancel::stopped() {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -359,11 +359,10 @@ mod tests {
             return;
         }
         let remote = hung_server();
-        let _token = crate::cancel::TOKEN_IN_TEST
+        let _stops = crate::cancel::STOPS_IN_TEST
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _stoppable = crate::cancel::Stoppable::enter();
-        crate::cancel::reset_stop();
+        let _job = crate::cancel::Job::start();
         let stopper = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(500));
             crate::cancel::request_stop();
@@ -371,7 +370,6 @@ mod tests {
         let started = Instant::now();
         let listed = lsjson(&remote);
         stopper.join().unwrap();
-        crate::cancel::reset_stop();
         assert!(listed.is_err(), "a stopped listing is no listing");
         assert!(
             started.elapsed() < Duration::from_secs(5),
