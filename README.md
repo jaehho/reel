@@ -1,5 +1,7 @@
 # reel
 
+**Retired on 2026-12-09** (#104). Camera cards now go through ashore, a separate card-offload app, and trips are reviewed and edited in Kdenlive.
+
 A desktop app for managing trip footage from DJI / GoPro / iPhone cards: ingest
 into per-trip workspaces, review and mark, cut, and push to a shared cloud.
 Successor to the `reel` shell script (`bin/.local/bin/reel`), which stays usable
